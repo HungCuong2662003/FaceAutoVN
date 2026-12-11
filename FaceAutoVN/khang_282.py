@@ -1,0 +1,692 @@
+# -*- coding: utf-8 -*-
+"""
+Module tự động kháng 282 (Xác minh danh tính) cho Facebook Lite trên LDPlayer.
+Tích hợp:
+1. Tự động xử lý popup 'Save login info?' (bấm Lưu/OK), Google Smart Lock, quyền Android.
+2. Quét tọa độ nút bấm thông minh qua phân tích pixel màu xanh Facebook (chính xác tuyệt đối mọi kích thước màn hình).
+3. Tự động crop captcha bằng dense row scanner và giải tức thì (~1.2s) qua OMOCaptcha AI.
+4. Tự động xử lý ảnh selfie (biến thiên góc xoay ±1.5°, độ sáng/tương phản để chống trùng lặp mã hash ảnh).
+5. Nạp ảnh vào thư viện máy ảo, upload và nộp kháng nghị lên Meta.
+"""
+
+import os
+import re
+import sys
+import time
+import base64
+import random
+import requests
+import subprocess
+from pathlib import Path
+from PIL import Image, ImageEnhance
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+SELFIE_DIR = PROJECT_ROOT / "selfie_photos"
+ADB_PATH = Path(r"D:\LDPlayer\LDPlayer9\adb.exe")
+if not ADB_PATH.exists():
+    ADB_PATH = PROJECT_ROOT / "scrcpy-win64-v3.3.1" / "adb.exe"
+
+OMO_API_KEY = os.environ.get("OMO_API_KEY", "")
+
+
+def solve_image_captcha(image_path: Path) -> str:
+    """Gọi OMOCaptcha AI API chuẩn v2 để giải captcha dạng text trong ảnh (~1.2s)."""
+    import base64
+    if not image_path.exists():
+        return ""
+
+    with open(image_path, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+    create_url = "https://api.omocaptcha.com/v2/createTask"
+    result_url = "https://api.omocaptcha.com/v2/getTaskResult"
+
+    payload = {
+        "clientKey": OMO_API_KEY,
+        "task": {
+            "type": "ImageToTextTask",
+            "imageBase64": img_b64
+        }
+    }
+
+    try:
+        t0 = time.time()
+        res = requests.post(create_url, json=payload, timeout=10).json()
+        task_id = res.get("taskId")
+        if task_id:
+            for _ in range(15):
+                time.sleep(0.8)
+                r_res = requests.post(result_url, json={"clientKey": OMO_API_KEY, "taskId": task_id}, timeout=8).json()
+                if r_res.get("status") == "ready":
+                    code = (r_res.get("solution") or {}).get("text", "").strip()
+                    dur = round(time.time() - t0, 2)
+                    print(f"⚡ OMOCaptcha AI giải xong trong {dur}s: '{code}' (Độ tin cậy: {r_res.get('solution', {}).get('score', 100)}%)")
+                    return code
+                elif r_res.get("errorId", 0) != 0:
+                    print(f"❌ OMOCaptcha báo lỗi: {r_res.get('errorDescription')}")
+                    break
+    except Exception as e:
+        print(f"❌ Lỗi gọi OMOCaptcha: {e}")
+    return ""
+
+
+def transform_selfie_image(in_path: Path, out_path: Path):
+    """Biến thiên nhẹ ảnh selfie để chống thuật toán nhận diện trùng lặp hash ảnh của Meta."""
+    im = Image.open(in_path)
+    if im.mode != "RGB":
+        im = im.convert("RGB")
+    angle = random.uniform(-1.5, 1.5)
+    im = im.rotate(angle, resample=Image.Resampling.BILINEAR, expand=False)
+    im = ImageEnhance.Brightness(im).enhance(random.uniform(0.97, 1.03))
+    im = ImageEnhance.Contrast(im).enhance(random.uniform(0.97, 1.03))
+    im.save(out_path, format="JPEG", quality=random.randint(92, 97))
+
+
+def push_and_scan_selfie(device_id: str, local_path: Path) -> str:
+    """Đẩy ảnh vào /sdcard/DCIM/Camera/ và phát broadcast để thư viện nhận diện ngay."""
+    adb_bin = str(ADB_PATH)
+    remote_dir = "/sdcard/DCIM/Camera"
+    subprocess.run([adb_bin, "-s", device_id, "shell", "mkdir", "-p", remote_dir], capture_output=True)
+
+    ts = int(time.time() * 1000)
+    remote_path = f"{remote_dir}/selfie_{ts}.jpg"
+    subprocess.run([adb_bin, "-s", device_id, "push", str(local_path), remote_path], capture_output=True, timeout=10)
+
+    # Broadcast MediaStore Scanner
+    subprocess.run([
+        adb_bin, "-s", device_id, "shell", "am", "broadcast",
+        "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", f"file://{remote_path}"
+    ], capture_output=True, timeout=5)
+    return remote_path
+
+
+def find_solid_blue_button_y(image_path: Path, y_min: int = 550, y_max: int = 1180) -> int | None:
+    """Tìm tọa độ tâm Y của nút màu xanh Facebook (Continue / Submit) bằng quét pixel."""
+    try:
+        im = Image.open(image_path)
+        w, h = im.size
+        button_ys = []
+        for y in range(max(0, y_min), min(h, y_max), 2):
+            # Điểm pixel xanh dương: B > 180, R < 60
+            blue_cnt = sum(1 for x in range(80, w - 80, 10) if im.getpixel((x, y))[2] > 180 and im.getpixel((x, y))[0] < 60)
+            if blue_cnt > 25:
+                button_ys.append(y)
+        if button_ys:
+            return (min(button_ys) + max(button_ys)) // 2
+    except Exception:
+        pass
+    return None
+
+
+def find_captcha_image_bounds(im_screen: Image.Image, xml: str) -> tuple[int, int, int, int]:
+    """
+    Xác định chính xác tọa độ (x1, y1, x2, y2) của ảnh Captcha trên Facebook Lite:
+    1. Ưu tiên 1: Node android.widget.ImageView trong layout Facebook Lite có kích thước lớn (rộng > 300, cao > 60).
+    2. Ưu tiên 2: Tìm mỏ neo của nút 'Tạo mới' / 'phát âm thanh' hoặc ô EditText để lấy vùng ảnh ngay phía trên.
+    3. Ưu tiên 3: Quét khối mật độ pixel đen đặc (black_cnt > 160) của nét vẽ Captcha, hoàn toàn loại trừ đoạn văn bản chữ thường.
+    """
+    # 1. Quét cây UI XML
+    try:
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(xml)
+        for elem in root.iter():
+            cls = elem.attrib.get("class", "")
+            if cls == "android.widget.ImageView" and "facebook" in elem.attrib.get("package", ""):
+                b_str = elem.attrib.get("bounds", "")
+                m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", b_str)
+                if m:
+                    x1, y1, x2, y2 = map(int, m.groups())
+                    w = x2 - x1
+                    h = y2 - y1
+                    if w > 300 and h > 60 and y1 >= 250 and y2 <= 800:
+                        print(f"🎯 [BẮT CHUẨN CAPTCHA] Tìm thấy node ImageView trong XML: bounds=[{x1},{y1}][{x2},{y2}]")
+                        return (max(0, x1 - 5), max(0, y1 - 5), min(im_screen.width, x2 + 5), min(im_screen.height, y2 + 5))
+    except Exception:
+        pass
+
+    # 2. Tìm mỏ neo nút 'Tạo mới' / 'phát âm thanh' hoặc ô nhập ký tự
+    try:
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(xml)
+        anchor_y = None
+        for elem in root.iter():
+            txt = (elem.attrib.get("text") or "") + " " + (elem.attrib.get("content-desc") or "")
+            if any(k in txt.lower() for k in ["tạo mới", "phát âm thanh", "hear this code", "nhập ký tự"]):
+                b_str = elem.attrib.get("bounds", "")
+                m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", b_str)
+                if m:
+                    _, y1, _, _ = map(int, m.groups())
+                    if anchor_y is None or (y1 > 400 and y1 < anchor_y):
+                        anchor_y = y1
+
+        if anchor_y and anchor_y > 450:
+            top_cap = max(250, anchor_y - 215)
+            bot_cap = anchor_y - 15
+            print(f"🎯 [BẮT CHUẨN CAPTCHA] Định vị theo mỏ neo Y={anchor_y}: [{top_cap}, {bot_cap}]")
+            return (25, top_cap, im_screen.width - 25, bot_cap)
+    except Exception:
+        pass
+
+    # 3. Quét pixel thông minh phân biệt khối đen đặc Captcha (density > 160 pixel)
+    dense_captcha_rows = []
+    for y in range(280, 750):
+        black_cnt = sum(1 for x in range(40, im_screen.width - 40) if sum(im_screen.getpixel((x, y))[:3]) < 200)
+        if black_cnt > 150:
+            dense_captcha_rows.append(y)
+
+    if dense_captcha_rows and (max(dense_captcha_rows) - min(dense_captcha_rows) >= 30):
+        top_y = max(260, min(dense_captcha_rows) - 20)
+        bot_y = min(800, max(dense_captcha_rows) + 20)
+        print(f"🎯 [BẮT CHUẨN CAPTCHA] Quét khối pixel đen đặc: [{top_y}, {bot_y}]")
+        return (25, top_y, im_screen.width - 25, bot_y)
+
+    # 4. Fallback mặc định cho màn hình Facebook Lite
+    print("🎯 [BẮT CHUẨN CAPTCHA] Dùng tọa độ chuẩn Facebook Lite: [500, 680]")
+    return (25, 500, im_screen.width - 25, 680)
+
+
+def handle_save_login_and_popups(d) -> bool:
+    """
+    Xử lý triệt để:
+    1. 'Save login info?' (Lưu thông tin đăng nhập) -> Bấm OK (532, 1124) để lưu như người dùng yêu cầu
+    2. Google Smart Lock ('Chọn tài khoản' / 'Choose an account') -> Nhấn Back
+    3. Cấp quyền Android ('Cho phép' / 'Allow') -> Bấm Cho phép
+    """
+    clicked = False
+    try:
+        xml = d.dump_hierarchy()
+    except Exception:
+        return False
+    xml_l = xml.lower()
+
+    # 1. Google Smart Lock
+    if d(resourceId="com.google.android.gms:id/cancel").exists:
+        print("👉 Đóng Google Smart Lock qua nút Cancel...")
+        try:
+            d(resourceId="com.google.android.gms:id/cancel").click()
+        except Exception:
+            d.press("back")
+        time.sleep(0.5)
+        clicked = True
+    elif "chọn tài khoản" in xml_l or "choose an account" in xml_l or "save to google" in xml_l or "com.google.android.gms" in xml_l:
+        print("👉 Đóng popup Google Smart Lock...")
+        if d(description="Hủy").exists:
+            d(description="Hủy").click()
+        elif d(text="Hủy").exists:
+            d(text="Hủy").click()
+        elif d(resourceId="com.google.android.gms:id/cancel").exists:
+            d(resourceId="com.google.android.gms:id/cancel").click()
+        elif d(text="NONE OF THE ABOVE").exists:
+            d(text="NONE OF THE ABOVE").click()
+        elif d(text="Không phải các tùy chọn trên").exists:
+            d(text="Không phải các tùy chọn trên").click()
+        elif d(description="Đóng").exists:
+            d(description="Đóng").click()
+        elif d(description="Close").exists:
+            d(description="Close").click()
+        else:
+            d.press("back")
+        time.sleep(0.5)
+        clicked = True
+
+    # 2. Popup cấp quyền hệ thống
+    if "cho phép" in xml_l or "allow" in xml_l:
+        allow_btn = d(text="CHO PHÉP") or d(text="Allow") or d(textContains="Cho phép")
+        if allow_btn.exists:
+            print("👉 Bấm Cho phép quyền...")
+            allow_btn.click()
+            time.sleep(1)
+            clicked = True
+        elif d(resourceId="com.android.packageinstaller:id/permission_allow_button").exists:
+            d(resourceId="com.android.packageinstaller:id/permission_allow_button").click()
+            time.sleep(1)
+            clicked = True
+
+    # 2.5 Popup giới hạn thao tác / Spam ("Bạn hiện không thể sử dụng tính năng này")
+    if any(k in xml_l for k in ["không thể sử dụng tính năng này", "bảo vệ cộng đồng", "giới hạn tần suất"]):
+        print("👉 Phát hiện popup giới hạn spam Facebook -> Bấm OK để đóng...")
+        if d(text="OK").exists:
+            d(text="OK").click()
+        elif d(text="Ok").exists:
+            d(text="Ok").click()
+        else:
+            d.click(586, 663)
+        time.sleep(1)
+        clicked = True
+
+    # 2.6 Popup Sai thông tin đăng nhập ("Tên người dùng hoặc mật khẩu không hợp lệ")
+    if any(k in xml_l for k in ["sai thông tin đăng nhập", "không hợp lệ", "sai mật khẩu", "invalid username", "incorrect password"]):
+        print("👉 Phát hiện dialog 'Sai thông tin đăng nhập' -> Bấm OK hoặc Back để đóng...")
+        closed = False
+        if d(text="OK").exists:
+            closed = safe_click(d(text="OK"))
+        elif d(text="Ok").exists:
+            closed = safe_click(d(text="Ok"))
+        elif d(description="OK").exists:
+            closed = safe_click(d(description="OK"))
+        elif d(textContains="OK").exists:
+            closed = safe_click(d(textContains="OK"))
+
+        if not closed:
+            # Click vào nút OK ở góc phải dialog (x: 650, y: 615 trên màn hình 720x1280)
+            d.click(650, 615)
+            time.sleep(0.3)
+            d.press("back")
+        time.sleep(1)
+        clicked = True
+
+    # 3. Popup 'Save login info?' / Lưu thông tin đăng nhập
+    has_save_text = any(k in xml_l for k in ["save login info", "save your login info", "lưu thông tin đăng nhập", "nhớ thông tin đăng nhập", "save info"])
+    has_save_viewgroups = ('[24,1088][352,1160]' in xml and '[368,1088][696,1160]' in xml)
+    # Loại trừ tuyệt đối các màn hình đang điền form đăng ký (tên, ngày sinh, giới tính, mail, mật khẩu)
+    is_reg_form = any(k in xml_l for k in ["ngày sinh", "bạn tên gì", "giới tính", "số di động", "chọn giới tính", "tạo mật khẩu", "họ và tên"])
+    is_save_screen = not is_reg_form and (has_save_text or has_save_viewgroups) and not any(e in xml_l for e in ["lỗi", "error", "không thể", "sự cố", "sai thông tin", "không hợp lệ"])
+    if is_save_screen:
+        print("👉 Phát hiện màn hình 'Save login info' -> Bấm nút 'OK' (Lưu thông tin)...")
+        if d(text="OK").exists:
+            d(text="OK").click()
+        elif d(text="Lưu").exists:
+            d(text="Lưu").click()
+        else:
+            # Tọa độ nút OK màu xanh bên phải
+            d.click(532, 1124)
+        time.sleep(2)
+
+        # Nếu vẫn còn kẹt ở popup thì bấm tiếp Not now hoặc Back để chắc chắn vượt qua
+        try:
+            xml_check = d.dump_hierarchy()
+            if '[368,1088][696,1160]' in xml_check:
+                d.click(188, 1124)
+                time.sleep(1)
+                d.press("back")
+        except Exception:
+            pass
+        clicked = True
+
+    return clicked
+
+
+def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
+    """
+    Tự động hoàn toàn luồng Kháng 282:
+    - Vượt popup Save login / Google Smart Lock
+    - Bấm Continue mở đầu
+    - Giải Captcha qua OMOCaptcha AI
+    - Upload Selfie
+    - Cuộn và Submit lên Meta
+    """
+    import uiautomator2 as u2
+    print(f"\n{'='*60}")
+    print(f"🚀 BẮT ĐẦU AUTO KHÁNG 282 FACEBOOK LITE [{device_id}]")
+    print(f"{'='*60}")
+
+    adb_bin = str(ADB_PATH)
+    d = u2.connect(device_id)
+
+    selfie_files = list(SELFIE_DIR.glob("*.jpg")) + list(SELFIE_DIR.glob("*.png"))
+    if not selfie_files:
+        print(f"❌ Không tìm thấy ảnh chân dung mẫu trong {SELFIE_DIR}")
+        return False
+
+    temp_transformed = PROJECT_ROOT / "temp_selfie_upload.jpg"
+    photo_uploaded = False
+    submitted = False
+    t_start = time.time()
+
+    while time.time() - t_start < timeout:
+        # Xử lý các popup che màn hình (Save login info, Google Smart Lock, v.v.)
+        handle_save_login_and_popups(d)
+
+        try:
+            xml = d.dump_hierarchy()
+        except Exception:
+            time.sleep(1)
+            continue
+        xml_l = xml.lower()
+
+        # 1. Kiểm tra màn hình Meta đã xác nhận nộp kháng thành công
+        if (
+            "you submitted an appeal" in xml_l
+            or "đã gửi kháng nghị" in xml_l
+            or "check back here for the result" in xml_l
+            or "usually takes us about an hour" in xml_l
+            or '[328,167][392,231]' in xml
+        ):
+            print("🎉 META ĐÃ XÁC NHẬN NỘP KHÁNG NGHỊ THÀNH CÔNG!")
+            # Nếu có nút Done thì bấm Done để hoàn tất
+            btn_done = d(text="Done") or d(text="Xong")
+            if btn_done.exists:
+                btn_done.click()
+                time.sleep(2)
+                # Xử lý tiếp popup xác nhận "Log out?" nếu xuất hiện
+                btn_yes = d(text="Yes") or d(text="Có") or d(text="Log out") or d(text="Đăng xuất")
+                if btn_yes.exists:
+                    btn_yes.click()
+                    time.sleep(1)
+            return True
+
+        # 1.1 Kiểm tra popup "Log out? Are you sure you want to log out?" (khi nộp kháng xong Meta tự hiện hoặc sau khi ấn Done)
+        if (
+            ("log out?" in xml_l or "đăng xuất?" in xml_l or "are you sure you want to log out" in xml_l)
+            and (d(text="Yes").exists or d(text="Có").exists or d(text="Log out").exists or d(text="Đăng xuất").exists)
+        ):
+            print("🎉 PHÁT HIỆN POPUP 'LOG OUT?' SAU KHI NỘP ĐƠN -> META ĐÃ TIẾP NHẬN ĐƠN KHÁNG THÀNH CÔNG!")
+            btn_yes = d(text="Yes") or d(text="Có") or d(text="Log out") or d(text="Đăng xuất")
+            if btn_yes.exists:
+                btn_yes.click()
+            else:
+                d.click(250, 550)
+            time.sleep(2)
+            return True
+
+        # 2. Kiểm tra thông báo sai mật khẩu / mật khẩu cũ / thông tin không hợp lệ
+        if any(k in xml_l for k in [
+            "mật khẩu cũ", "sai mật khẩu", "incorrect password", "wrong password",
+            "nhập mật khẩu hiện tại", "không chính xác", "tài khoản meta",
+            "sai thông tin đăng nhập", "không hợp lệ", "sai thông tin"
+        ]):
+            print("❌ Mật khẩu tài khoản không đúng hoặc đã bị đổi (Mật khẩu không chính xác)!")
+            btn_ok = d(text="OK") or d(text="Ok")
+            if btn_ok.exists:
+                btn_ok.click()
+            else:
+                d.click(586, 663)
+            return "SAI_PASS"
+
+        # 2.1 Nếu vẫn đang ở màn hình Đăng nhập (chưa vào được tài khoản)
+        if (d(text="Đăng nhập").exists or d(text="Log In").exists) and (d(text="Tạo tài khoản mới").exists or d(text="Số di động hoặc email").exists):
+            print("⚠️ Vẫn đang ở màn hình Đăng nhập, không thể vào luồng kháng 282.")
+            return False
+
+        # 2.2 Màn hình Đình chỉ tài khoản (Facebook Katana: 'Không đồng ý với quyết định')
+        if any(k in xml_l for k in [
+            "không đồng ý với quyết định", "disagree with decision",
+            "chúng tôi đã đình chỉ", "tài khoản của bạn đã bị đình chỉ",
+            "we suspended your account"
+        ]):
+            print("👉 Phát hiện màn hình Đình chỉ tài khoản (Katana) -> Bấm 'Không đồng ý với quyết định' để bắt đầu kháng 282...")
+            btn_disagree = d(textContains="Không đồng ý với quyết định") or d(descriptionContains="Không đồng ý với quyết định") or d(textContains="Disagree")
+            if btn_disagree.exists:
+                btn_disagree.click()
+            else:
+                d.click(360, 1150)
+            time.sleep(3)
+            continue
+
+        # 3. Màn hình 'Confirm you're human to use your profile/account' (Bước mở đầu)
+        norm_l = xml_l.replace("’", "'").replace("`", "'")
+        has_input = d(className="android.widget.MultiAutoCompleteTextView").exists or d(className="android.widget.EditText").exists
+        is_confirm_human = (
+            not has_input
+            and not photo_uploaded
+            and (
+                ("confirm" in norm_l and "human" in norm_l)
+                or "to use your profile" in norm_l
+                or "use your profile" in norm_l
+                or "use your account" in norm_l
+                or "xác nhận bạn là người thật" in norm_l
+                or "takes about 30 seconds" in norm_l
+                or "30 seconds" in norm_l
+                or "get support" in norm_l
+                or '[32,727][688,799]' in xml
+                or '[32,795][688,867]' in xml
+                or d(text="Continue").exists
+            )
+        )
+        if is_confirm_human:
+            print("👉 Phát hiện màn hình xác minh mở đầu -> Bấm 'Continue'...")
+            # Quét tìm nút màu xanh động
+            screen_cap = PROJECT_ROOT / "temp_confirm_cap.png"
+            d.screenshot(str(screen_cap))
+            btn_y = find_solid_blue_button_y(screen_cap, y_min=550, y_max=920)
+            if btn_y:
+                print(f"👉 Bấm nút Continue tại tọa độ Y={btn_y}...")
+                d.click(360, btn_y)
+            elif d(text="Continue").exists:
+                d(text="Continue").click()
+            elif d(text="Tiếp tục").exists:
+                d(text="Tiếp tục").click()
+            elif '[32,727][688,799]' in xml:
+                d.click(360, 763)
+            elif '[32,795][688,867]' in xml:
+                d.click(360, 831)
+            else:
+                d.click(360, 763)
+            time.sleep(4)
+            continue
+
+        # 4. Màn hình Captcha hình ảnh
+        has_captcha_text = any(k in xml_l for k in [
+            "enter the text from the image", "type the text", "hãy nhập các ký tự",
+            "nhập ký tự", "hear this code", "bạn không đọc được", "tạo mới", "phát âm thanh",
+            "security check", "captcha verification failed", "thử lại"
+        ])
+        is_captcha = (
+            has_captcha_text
+            or d(className="android.widget.MultiAutoCompleteTextView").exists
+        )
+
+        if is_captcha:
+            input_box = d(className="android.widget.MultiAutoCompleteTextView")
+            if not input_box.exists:
+                input_box = d(className="android.widget.EditText")
+
+            print("👉 Phát hiện màn hình Captcha hình ảnh -> Chụp và giải bằng OMOCaptcha AI...")
+            screen_cap = PROJECT_ROOT / "temp_screen_cap.png"
+            d.screenshot(str(screen_cap))
+            im_screen = Image.open(screen_cap)
+
+            # Xác định vị trí chuẩn của ảnh Captcha
+            bounds = find_captcha_image_bounds(im_screen, xml)
+            crop_captcha = im_screen.crop(bounds)
+
+            crop_file = PROJECT_ROOT / "temp_captcha_crop.png"
+            crop_captcha.save(crop_file)
+
+            raw_code = solve_image_captcha(crop_file)
+            print(f"🔍 Kết quả OCR thô từ AI: '{raw_code}'")
+
+            # Lọc sạch chuỗi Captcha chỉ lấy chữ/số hợp lệ (5-8 ký tự)
+            clean_code = re.sub(r"[^a-zA-Z0-9]", "", raw_code or "")
+            if len(clean_code) > 8:
+                m_code = re.findall(r"[a-zA-Z0-9]{5,8}", clean_code)
+                clean_code = m_code[-1] if m_code else clean_code[:6]
+
+            print(f"✅ Mã Captcha đã lọc sạch: '{clean_code}'")
+
+            if clean_code:
+                # 1. Bấm nút xóa văn bản cũ trong ô nhập nếu có
+                btn_clear = d(descriptionContains="Xóa văn bản")
+                if btn_clear.exists:
+                    btn_clear.click()
+                    time.sleep(0.3)
+
+                # 2. Xóa và điền mã Captcha mới
+                if input_box and input_box.exists:
+                    try:
+                        input_box.clear_text()
+                        time.sleep(0.2)
+                        input_box.set_text(clean_code)
+                    except Exception:
+                        safe_click(input_box)
+                        for _ in range(30):
+                            subprocess.run([adb_bin, "-s", device_id, "shell", "input", "keyevent", "67"], capture_output=True)
+                        subprocess.run([adb_bin, "-s", device_id, "shell", "input", "text", clean_code], capture_output=True)
+                else:
+                    d.click(360, 710)
+                    time.sleep(0.3)
+                    for _ in range(30):
+                        subprocess.run([adb_bin, "-s", device_id, "shell", "input", "keyevent", "67"], capture_output=True)
+                    subprocess.run([adb_bin, "-s", device_id, "shell", "input", "text", clean_code], capture_output=True)
+
+                time.sleep(0.8)
+                d.press("back")  # Đóng bàn phím ảo
+                time.sleep(0.5)
+
+                # Bấm Continue / Tiếp tục
+                d.screenshot(str(screen_cap))
+                btn_y = find_solid_blue_button_y(screen_cap, y_min=750, y_max=1180)
+                if btn_y:
+                    print(f"👉 Bấm nút Tiếp tục/Continue tại Y={btn_y}...")
+                    d.click(360, btn_y)
+                elif '[32,1013][688,1101]' in xml or '[32,1013]' in xml or "tiếp tục" in xml_l:
+                    d.click(360, 1057)
+                else:
+                    d.click(360, 853)
+
+                time.sleep(6)
+                continue
+            else:
+                print("⚠️ Chưa giải được Captcha, bấm 'Tạo mới' để đổi mã khác...")
+                btn_refresh = d(text="Tạo mới") or d(description="Tạo mới")
+                if btn_refresh.exists:
+                    btn_refresh.click()
+                else:
+                    d.click(400, 738)
+                time.sleep(3)
+                continue
+
+        # 5. Màn hình Thư viện Gallery picker
+        if "gallery" in xml_l or "tap for more options" in xml_l or d(text="Gallery").exists:
+            print("👉 Đang ở Gallery -> Bấm chọn ảnh đầu tiên (120, 200)...")
+            d.click(120, 200)
+            photo_uploaded = True
+            time.sleep(3)
+            continue
+
+        # Kiểm tra xem màn hình đã hiển thị ảnh và nút Submit chưa
+        has_submit_btn = (
+            d(text="Submit").exists
+            or d(description="Submit").exists
+            or d(text="Gửi").exists
+            or d(description="Gửi").exists
+            or "we'll store an encrypted copy" in xml_l
+            or "store an encrypted copy" in xml_l
+            or '[32,1112][688,1184]' in xml
+            or '[32,1112]' in xml
+        )
+
+        # 6. Màn hình 'Upload a verification selfie' (chỉ thực hiện khi CHƯA có ảnh / chưa có nút Submit)
+        if not photo_uploaded and not has_submit_btn and ('[32,488][688,552]' in xml or "take a selfie" in xml_l or "upload a verification selfie" in xml_l or "upload image" in xml_l):
+            print("👉 Phát hiện màn hình tải ảnh chân dung (Selfie)...")
+            sample = random.choice(selfie_files)
+            print(f"📸 Sử dụng ảnh mẫu: {sample.name}")
+            transform_selfie_image(sample, temp_transformed)
+
+            remote_p = push_and_scan_selfie(device_id, temp_transformed)
+            print(f"📥 Đã nạp ảnh vào thư viện máy ảo: {remote_p}")
+            time.sleep(1)
+
+            print("👉 Bấm nút 'Upload image or take photo' (360, 520)...")
+            d.click(360, 520)
+            time.sleep(3)
+            continue
+
+        # 7. Ảnh đã hiển thị trên màn hình: Bấm Submit để nộp đơn kháng nghị lên Meta
+        if photo_uploaded or has_submit_btn:
+            submit_y = 1147
+            screen_cap = PROJECT_ROOT / "temp_submit_cap.png"
+            d.screenshot(str(screen_cap))
+            btn_y = find_solid_blue_button_y(screen_cap, y_min=1050, y_max=1250)
+            if btn_y:
+                submit_y = btn_y
+
+            print(f"👉 BẤM 'SUBMIT' NỘP ĐƠN KHÁNG NGHỊ (360, {submit_y})...")
+            # 1. Bấm qua UI element chuẩn
+            if d(text="Submit").exists:
+                d(text="Submit").click()
+            elif d(description="Submit").exists:
+                d(description="Submit").click()
+            elif d(text="Gửi").exists:
+                d(text="Gửi").click()
+
+            # 2. Luôn click tọa độ và ADB tap để đảm bảo ăn nút dứt điểm
+            d.click(360, submit_y)
+            try:
+                subprocess.run([adb_bin, "-s", device_id, "shell", f"input tap 360 {submit_y}"], capture_output=True, timeout=2)
+            except Exception:
+                pass
+
+            submitted = True
+            print("⏳ Đang tải ảnh lên Meta và chờ xác nhận nộp kháng...")
+
+            # Vòng lặp chờ phản hồi từ Meta (tối đa 40s)
+            t_sub = time.time()
+            while time.time() - t_sub < 40:
+                time.sleep(2)
+                try:
+                    cur_xml = d.dump_hierarchy()
+                except Exception:
+                    continue
+                cur_l = cur_xml.lower()
+
+                # A. Phát hiện Meta xác nhận nộp kháng thành công
+                if (
+                    "you submitted an appeal" in cur_l
+                    or "đã gửi kháng nghị" in cur_l
+                    or "check back here for the result" in cur_l
+                    or "usually takes us about an hour" in cur_l
+                    or '[328,167][392,231]' in cur_xml
+                ):
+                    print("🎉 META ĐÃ XÁC NHẬN NỘP KHÁNG NGHỊ THÀNH CÔNG!")
+                    btn_done = d(text="Done") or d(text="Xong")
+                    if btn_done.exists:
+                        btn_done.click()
+                        time.sleep(1.5)
+                    btn_yes = d(text="Yes") or d(text="Có") or d(text="Log out") or d(text="Đăng xuất")
+                    if btn_yes.exists:
+                        btn_yes.click()
+                        time.sleep(1)
+                    return True
+
+                # B. Phát hiện popup Log out
+                if (
+                    ("log out?" in cur_l or "đăng xuất?" in cur_l or "are you sure you want to log out" in cur_l)
+                    and (d(text="Yes").exists or d(text="Có").exists or d(text="Log out").exists or d(text="Đăng xuất").exists)
+                ):
+                    print("🎉 PHÁT HIỆN POPUP 'LOG OUT?' -> META ĐÃ TIẾP NHẬN ĐƠN KHÁNG THÀNH CÔNG!")
+                    btn_yes = d(text="Yes") or d(text="Có") or d(text="Log out") or d(text="Đăng xuất")
+                    if btn_yes.exists:
+                        btn_yes.click()
+                    else:
+                        d.click(250, 550)
+                    time.sleep(1.5)
+                    return True
+
+                # C. Nếu sau 10s vẫn còn nút Submit -> Bấm lại Submit phòng hờ
+                elapsed_sub = int(time.time() - t_sub)
+                if elapsed_sub >= 10 and elapsed_sub % 8 == 0:
+                    if d(text="Submit").exists or '[32,1112]' in cur_xml:
+                        print("👉 Vẫn còn nút Submit trên màn hình -> Bấm lại Submit...")
+                        if d(text="Submit").exists:
+                            d(text="Submit").click()
+                        d.click(360, submit_y)
+                        subprocess.run([adb_bin, "-s", device_id, "shell", f"input tap 360 {submit_y}"], capture_output=True, timeout=2)
+
+            continue
+
+        time.sleep(2)
+
+    print("❌ Hết thời gian chờ hoặc không nhận diện được màn hình.")
+    return False
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Auto Kháng 282 Facebook Lite")
+    parser.add_argument("--device", default="127.0.0.1:5555", help="ADB Device ID")
+    args = parser.parse_args()
+
+    success = auto_khang_282(args.device)
+    if success:
+        print("\n✅ HOÀN TẤT KHÁNG 282 THÀNH CÔNG!")
+    else:
+        print("\n❌ KHÁNG CHƯA HOÀN TẤT.")

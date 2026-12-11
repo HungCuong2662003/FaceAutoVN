@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime/generated outputs
+outputs/*.png
+outputs/*.jpg
+outputs/*.jpeg
+outputs/*.webp
+outputs/*.bmp
+
+# Local/editor
+.vscode/
+*.log
+local_settings.json
+
+# Credentials and private account data
+.env
+.env.*
+!.env.example
+hotmail_list.txt
+registered_accounts.txt
+proxies.txt
+postern.conf
+selfie_photos/
+
+# Local packages and generated captures
+outputs/
+apk/
+/*.png
+/*.jpg
+/*.xml
+/local_archive/

@@ -1,0 +1,7 @@
+opencv-python
+requests
+numpy
+Pillow
+ultralytics
+PySide6
+uiautomator2
