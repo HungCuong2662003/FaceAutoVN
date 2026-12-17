@@ -116,6 +116,29 @@ class ProxyUtilsTests(unittest.TestCase):
         self.assertNotIn("SUPER_SECRET_PWD", redacted)
         self.assertIn("p.webshare.io:1080", redacted)
 
+        di1 = resolve_proxy_entry("socks5://testlogin__cr.jp,sg,kr;sessid.auto:testpass@gw.dataimpulse.com:824")
+        di2 = resolve_proxy_entry("socks5://testlogin__cr.jp,sg,kr;sessid.auto:testpass@gw.dataimpulse.com:824")
+        dp1 = parse_proxy_endpoint(di1)
+        dp2 = parse_proxy_endpoint(di2)
+        self.assertIsNotNone(dp1)
+        self.assertIsNotNone(dp2)
+        self.assertEqual(dp1["scheme"], "socks5")
+        self.assertEqual(dp1["port"], "824")
+        self.assertRegex(dp1["user"], r"^testlogin__cr\.jp,sg,kr;sessid\.fvn[0-9a-f]{8}$")
+        self.assertRegex(dp2["user"], r"^testlogin__cr\.jp,sg,kr;sessid\.fvn[0-9a-f]{8}$")
+        self.assertNotEqual(dp1["user"], dp2["user"])
+
+        di_http = resolve_proxy_entry("http://testlogin:testpass@gw.dataimpulse.com:823")
+        dp_http = parse_proxy_endpoint(di_http)
+        self.assertIsNotNone(dp_http)
+        self.assertEqual(dp_http["scheme"], "http")
+        self.assertEqual(dp_http["port"], "823")
+        self.assertRegex(dp_http["user"], r"^testlogin__sessid\.fvn[0-9a-f]{8}$")
+
+        di_redacted = redact_proxy_for_log(di1)
+        self.assertNotIn("testpass", di_redacted)
+        self.assertIn("gw.dataimpulse.com:824", di_redacted)
+
 
 class RuntimeBugRegressionTests(unittest.TestCase):
     def test_khang282_click_first_existing_and_popups_no_nameerror(self):

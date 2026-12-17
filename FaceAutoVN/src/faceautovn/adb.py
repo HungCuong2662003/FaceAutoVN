@@ -193,8 +193,8 @@ class ADBController:
         self._run_adb_command("shell rm -rf /sdcard/.facebook* >nul 2>nul")
         self._run_adb_command("shell rm -rf /data/local/tmp/* >nul 2>nul")
 
-        # Xóa sạch Google Play Services và GSF ID để không bị liên kết danh tính cũ
-        self._run_adb_command("shell pm clear com.google.android.gms >nul 2>nul")
+        # Ngắt tiến trình GMS (không pm clear GMS để tránh tải lại 50MB Chimera qua Proxy), xóa GSF ID
+        self._run_adb_command("shell am force-stop com.google.android.gms >nul 2>nul")
         self._run_adb_command("shell pm clear com.google.android.gsf >nul 2>nul")
         self._run_adb_command("shell rm -f /data/system/users/0/accounts.db* >nul 2>nul")
         time.sleep(1.5)

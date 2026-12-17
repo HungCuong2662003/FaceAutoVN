@@ -38,6 +38,97 @@ POSTERN_APK_CANDIDATES = [
     _ROOT_DIR / "postern.apk",
 ]
 
+BLOCKED_BW_DOMAINS = (
+    "gvt1.com",
+    "gvt2.com",
+    "googleapis.com",
+    "play.google.com",
+    "android.clients.google.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "ggpht.com",
+    "1e100.net",
+    "ldmnq.com",
+    "ldplayer.net",
+    "flyyes.com",
+)
+
+
+def apply_proxy_bandwidth_firewall(adb_path: str, device_id: str) -> bool:
+    """Chặn lưu lượng nền Google Play / GMS / LDPlayer để tiết kiệm 90%+ dung lượng Proxy."""
+    adb = adb_path or "adb"
+    domain_rules = []
+    for dom in BLOCKED_BW_DOMAINS:
+        domain_rules.append(
+            f"iptables -A FACEAUTOVN_BW -p tcp -m string --algo bm --string '{dom}' -j REJECT --reject-with tcp-reset"
+        )
+        domain_rules.append(
+            f"iptables -A FACEAUTOVN_BW -p udp --dport 443 -m string --algo bm --string '{dom}' -j DROP"
+        )
+    domain_block_sql = "\n".join(domain_rules)
+
+    script = f"""
+pm disable-user --user 0 com.android.vending >/dev/null 2>&1 || true
+pm disable-user --user 0 com.android.ld.appstore >/dev/null 2>&1 || true
+am force-stop com.google.android.gms >/dev/null 2>&1 || true
+cmd netpolicy set restrict-background true >/dev/null 2>&1 || true
+for pkg in com.facebook.lite com.tunnelworkshop.postern com.facebook.katana com.instagram.android; do
+    uid=$(grep "^$pkg " /data/system/packages.list 2>/dev/null | awk '{{print $2}}')
+    [ -n "$uid" ] && cmd netpolicy add restrict-background-whitelist "$uid" >/dev/null 2>&1 || true
+done
+for pkg in com.google.android.gms com.android.vending com.android.ld.appstore com.ldmnq.launcher3 com.android.chrome; do
+    uid=$(grep "^$pkg " /data/system/packages.list 2>/dev/null | awk '{{print $2}}')
+    [ -n "$uid" ] && cmd netpolicy add restrict-background-blacklist "$uid" >/dev/null 2>&1 || true
+done
+iptables -N FACEAUTOVN_BW 2>/dev/null || iptables -F FACEAUTOVN_BW
+iptables -C OUTPUT -j FACEAUTOVN_BW 2>/dev/null || iptables -I OUTPUT 1 -j FACEAUTOVN_BW
+iptables -A FACEAUTOVN_BW -o lo -j ACCEPT
+iptables -A FACEAUTOVN_BW -d 127.0.0.0/8 -j ACCEPT
+iptables -A FACEAUTOVN_BW -d 10.0.0.0/8 -j ACCEPT
+iptables -A FACEAUTOVN_BW -d 172.16.0.0/12 -j ACCEPT
+iptables -A FACEAUTOVN_BW -d 192.168.0.0/16 -j ACCEPT
+iptables -A FACEAUTOVN_BW -p tcp --sport 5555 -j ACCEPT
+{domain_block_sql}
+iptables -A FACEAUTOVN_BW -j RETURN
+"""
+    try:
+        res = subprocess.run(
+            [adb, "-s", device_id, "shell", "su", "0", "sh"],
+            input=script.strip() + "\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return res.returncode == 0
+    except Exception as exc:
+        print(f"[FIREWALL] [{device_id}] Luu y apply_proxy_bandwidth_firewall: {exc}")
+        return False
+
+
+def disable_proxy_bandwidth_firewall(adb_path: str, device_id: str) -> bool:
+    """Gỡ bỏ tường lửa tiết kiệm Proxy khi cần khôi phục kết nối Google Play / GMS."""
+    adb = adb_path or "adb"
+    script = """
+iptables -D OUTPUT -j FACEAUTOVN_BW 2>/dev/null || true
+iptables -F FACEAUTOVN_BW 2>/dev/null || true
+iptables -X FACEAUTOVN_BW 2>/dev/null || true
+cmd netpolicy set restrict-background false >/dev/null 2>&1 || true
+pm enable com.android.vending >/dev/null 2>&1 || true
+pm enable com.android.ld.appstore >/dev/null 2>&1 || true
+"""
+    try:
+        res = subprocess.run(
+            [adb, "-s", device_id, "shell", "su", "0", "sh"],
+            input=script.strip() + "\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return res.returncode == 0
+    except Exception as exc:
+        print(f"[FIREWALL] [{device_id}] Luu y disable_proxy_bandwidth_firewall: {exc}")
+        return False
+
 
 def _find_postern_apk() -> Path | None:
     for p in POSTERN_APK_CANDIDATES:
@@ -232,16 +323,20 @@ def _configure(device_id: str, host: str, port: str, adb: str, user: str = "", p
     # Đảm bảo Rule Match All trỏ qua Proxy/Tunnel chứ không bị Passthrough trực tiếp
     ensure_postern_match_all_rule(d)
 
-    # ---- 2. Bật VPN nếu chưa bật (Chỉ mở menu 1 lần duy nhất, không tắt bật thừa thãi) ----
+    # ---- 2. Khởi động lại VPN để ngắt socket cũ và nhận IP mới ngay ----
     d.click(30, 95)
     time.sleep(0.4)
+    if d(text="VPN Off").exists:
+        d(text="VPN Off").click()
+        time.sleep(0.6)
+        d.click(30, 95)
+        time.sleep(0.4)
+
     if d(text="VPN On").exists:
-        # VPN đang tắt -> Bật lên
         d(text="VPN On").click()
         time.sleep(0.8)
         _dismiss_dialogs(d)
     else:
-        # VPN Off nghĩa là VPN đang chạy sẵn, nhấn Back đóng menu luôn
         d.press("back")
 
     time.sleep(0.3)
@@ -272,6 +367,9 @@ def setup_postern_proxy(device_id: str, proxy_host_port: str, adb_path: str = No
     port = parsed["port"]
     user = parsed["user"]
     pwd = parsed["pwd"]
+
+    # Bật tường lửa 3 lớp chặn Google Play / GMS / LDPlayer trước khi kết nối Proxy
+    apply_proxy_bandwidth_firewall(adb, device_id)
 
     # Tắt http_proxy hệ thống (tránh trỏ vào IP cũ đã chết), để Postern lo toàn bộ
     subprocess.run([adb, "-s", device_id, "shell", "settings", "put", "global", "http_proxy", ":0"],

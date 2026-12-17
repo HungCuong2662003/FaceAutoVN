@@ -1149,7 +1149,11 @@ class ProxyCheckWorker(QThread):
             if parsed_px:
                 host = parsed_px["host"]
                 port = int(parsed_px["port"])
-                if "webshare.io" in host.lower():
+                if "dataimpulse.com" in host.lower():
+                    info["type"] = "DataImpulse Dân Cư (SOCKS5)" if parsed_px["scheme"] == "socks5" else "DataImpulse Dân Cư (HTTP)"
+                    info["key_expiration"] = "Theo GB (Không hết hạn)"
+                    info["ip_expiration"] = "Xoay Sticky mỗi nick"
+                elif "webshare.io" in host.lower():
                     info["type"] = "Webshare Dân Cư (SOCKS5)" if parsed_px["scheme"] == "socks5" else "Webshare Dân Cư (HTTP)"
                     info["key_expiration"] = "Theo gói GB"
                     info["ip_expiration"] = "Xoay Sticky mỗi vòng" if "-auto" in entry.lower() else "Sticky / Xoay"
@@ -1360,6 +1364,8 @@ class ProxyManagerDialog(QDialog):
                 p_type = "WWProxy"
             elif low.startswith("shoplike:"):
                 p_type = "ShopLike"
+            elif "dataimpulse.com" in low:
+                p_type = "DataImpulse Dân Cư (SOCKS5)" if low.startswith("socks5") else "DataImpulse Dân Cư (HTTP)"
             elif "webshare.io" in low:
                 p_type = "Webshare Dân Cư (SOCKS5)" if low.startswith("socks5") else "Webshare Dân Cư (HTTP)"
             elif low.startswith("socks5"):
@@ -2177,9 +2183,9 @@ class MultiTabRegDialog(QDialog):
                 subprocess.run([adb_bin, "-s", dev, "shell", "su 0 sqlite3 /data/system_de/0/accounts_de.db 'DELETE FROM accounts; DELETE FROM grants; DELETE FROM shared_accounts;'"], capture_output=True, timeout=5)
                 subprocess.run([adb_bin, "-s", dev, "shell", "su 0 sqlite3 /data/system_ce/0/accounts_ce.db 'DELETE FROM accounts; DELETE FROM authtokens; DELETE FROM extras;'"], capture_output=True, timeout=5)
                 subprocess.run([adb_bin, "-s", dev, "shell", "su 0 rm -f /data/system/sync/accounts.xml"], capture_output=True, timeout=5)
-                subprocess.run([adb_bin, "-s", dev, "shell", "pm", "clear", "com.google.android.gms"], capture_output=True, timeout=5)
+                subprocess.run([adb_bin, "-s", dev, "shell", "am", "force-stop", "com.google.android.gms"], capture_output=True, timeout=5)
                 subprocess.run([adb_bin, "-s", dev, "shell", "pm", "clear", "com.google.android.gsf"], capture_output=True, timeout=5)
-                subprocess.run([adb_bin, "-s", dev, "shell", "pm", "clear", "com.android.vending"], capture_output=True, timeout=5)
+                subprocess.run([adb_bin, "-s", dev, "shell", "am", "force-stop", "com.android.vending"], capture_output=True, timeout=5)
 
                 # Tắt và dọn sạch cả 2 bản Facebook
                 subprocess.run([adb_bin, "-s", dev, "shell", "am", "force-stop", "com.facebook.katana"], capture_output=True, timeout=3)

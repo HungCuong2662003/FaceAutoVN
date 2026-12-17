@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 from urllib.parse import urlparse
 import requests
@@ -115,6 +116,20 @@ def resolve_proxy_entry(entry: str, timeout: int = 8) -> str:
     parsed = parse_proxy_endpoint(entry)
     if parsed:
         user = parsed.get("user", "")
+        host_l = (parsed.get("host") or "").lower()
+        port_s = str(parsed.get("port") or "")
+        sid = f"fvn{secrets.token_hex(4)}"
+
+        if re.search(r"sessid\.auto\b", user, flags=re.IGNORECASE):
+            updated = dict(parsed)
+            updated["user"] = re.sub(r"sessid\.auto\b", f"sessid.{sid}", user, flags=re.IGNORECASE)
+            return format_proxy_endpoint(updated)
+
+        if "dataimpulse.com" in host_l and user and "sessid." not in user.lower() and port_s in ("823", "824"):
+            updated = dict(parsed)
+            updated["user"] = f"{user};sessid.{sid}" if "__" in user else f"{user}__sessid.{sid}"
+            return format_proxy_endpoint(updated)
+
         if user.lower().endswith("-auto"):
             updated = dict(parsed)
             updated["user"] = f"{user[:-5]}-{secrets.randbelow(90000) + 10000}"
