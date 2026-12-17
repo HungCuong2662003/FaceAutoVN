@@ -8,6 +8,7 @@ Script chạy tự động kháng 282 hàng loạt cho các tài khoản Faceboo
 """
 
 import os
+import re
 import sys
 import time
 import secrets
@@ -25,13 +26,14 @@ if hasattr(sys.stdout, "reconfigure"):
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 ACC_FILE = PROJECT_ROOT / "registered_accounts.txt"
-ADB_PATH = Path(r"D:\LDPlayer\LDPlayer9\adb.exe")
-os.environ["ADBUTILS_ADB_PATH"] = str(ADB_PATH)
-if not ADB_PATH.exists():
-    ADB_PATH = PROJECT_ROOT / "scrcpy-win64-v3.3.1" / "adb.exe"
-
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "src" / "faceautovn"))
+from ldplayer_paths import find_adb_path
+from postern_vpn import dismiss_postern_android14_dialogs, ensure_postern_installed, ensure_postern_match_all_rule
+from proxy_utils import parse_proxy_endpoint, redact_proxy_for_log
+
+ADB_PATH = find_adb_path(PROJECT_ROOT)
+os.environ["ADBUTILS_ADB_PATH"] = str(ADB_PATH)
 from reg_fb_lite import get_resolved_proxy
 from khang_282 import auto_khang_282, handle_save_login_and_popups
 
@@ -46,14 +48,11 @@ def rotate_proxy_and_update_postern(device_id: str = "127.0.0.1:5555", proxy_idx
     adb_bin = str(ADB_PATH)
     os.environ["ADBUTILS_ADB_PATH"] = adb_bin
 
-    # Ưu tiên tuyệt đối định dạng TCP 127.0.0.1:555x
-    alias_to_tcp = {
-        "emulator-5554": "127.0.0.1:5555",
-        "emulator-5556": "127.0.0.1:5557",
-        "emulator-5558": "127.0.0.1:5559",
-    }
-    if device_id in alias_to_tcp:
-        device_id = alias_to_tcp[device_id]
+    # Ưu tiên tuyệt đối định dạng TCP 127.0.0.1:555x cho mọi tab LDPlayer
+    if device_id and device_id.startswith("emulator-"):
+        port_part = device_id.split("-", 1)[1]
+        if port_part.isdigit():
+            device_id = f"127.0.0.1:{int(port_part) + 1}"
 
     try:
         out = subprocess.run([adb_bin, "devices"], capture_output=True, text=True, timeout=3).stdout or ""
@@ -67,19 +66,29 @@ def rotate_proxy_and_update_postern(device_id: str = "127.0.0.1:5555", proxy_idx
     print(f"🔄 Kiểm tra và tiến hành xoay IP Proxy cho thiết bị [{device_id}]...")
 
     px = get_resolved_proxy(device_id, proxy_idx=proxy_idx)
-    if not px or ":" not in px:
+    parsed = parse_proxy_endpoint(px)
+    if not parsed:
         print(f"⚠️ [{device_id}] Không lấy được Proxy mới (Key có thể đã hết hạn hoặc chưa cấu hình).")
         print("👉 Đang tạm tắt Postern VPN để đảm bảo máy ảo có kết nối Internet trực tiếp...")
         subprocess.run([adb_bin, "-s", device_id, "shell", "am", "force-stop", "com.tunnelworkshop.postern"], capture_output=True, timeout=2)
         subprocess.run([adb_bin, "-s", device_id, "shell", "settings", "put", "global", "http_proxy", ":0"], capture_output=True, timeout=2)
         return ""
 
-    px_parts = [x.strip() for x in px.strip().split(":")]
-    host = px_parts[0]
-    port = px_parts[1] if len(px_parts) > 1 else "8080"
-    user = px_parts[2] if len(px_parts) >= 4 else ""
-    pwd = px_parts[3] if len(px_parts) >= 4 else ""
-    print(f"👉 Proxy mới nhận được: {host}:{port}" + (f" (Auth: {user})" if user else ""))
+    scheme = parsed["scheme"]
+    host = parsed["host"]
+    port = parsed["port"]
+    user = parsed["user"]
+    pwd = parsed["pwd"]
+    print(f"👉 Proxy mới nhận được ({scheme.upper()}): {host}:{port}" + (f" (Auth: {user})" if user else ""))
+
+    if not ensure_postern_installed(adb_bin, device_id):
+        print(f"❌ [{device_id}] Chưa cài đặt Postern VPN trên máy ảo (thiếu apk/postern.apk)!")
+        return ""
+
+    subprocess.run([adb_bin, "-s", device_id, "shell", "appops", "set", "com.tunnelworkshop.postern", "ACTIVATE_VPN", "allow"],
+                   capture_output=True, timeout=4)
+
+    result_box = {"ok": False}
 
     def _do_config_postern():
         for attempt in range(1, 3):
@@ -89,6 +98,7 @@ def rotate_proxy_and_update_postern(device_id: str = "127.0.0.1:5555", proxy_idx
                 time.sleep(0.4)
                 d.app_start("com.tunnelworkshop.postern")
                 time.sleep(1.2)
+                dismiss_postern_android14_dialogs(d)
 
                 # 1. Điều hướng vào màn hình danh sách Proxy
                 is_proxy_list = d(text="Add Proxy").exists or d.xpath("//*[contains(@text, 'Add Proxy')]").exists
@@ -113,54 +123,70 @@ def rotate_proxy_and_update_postern(device_id: str = "127.0.0.1:5555", proxy_idx
                     d.click(200, 200)
                 time.sleep(0.8)
 
-                # 3. Điền Host và Port
+                # 3. Chọn đúng loại Proxy (HTTP CONNECT / SOCKS5) & Điền Host/Port
+                want_type = "SOCKS5" if scheme == "socks5" else "HTTPS/HTTP CONNECT"
+                spinners = d(resourceId="com.tunnelworkshop.postern:id/proxy_type_spinner")
+                if not spinners.exists:
+                    spinners = d(className="android.widget.Spinner")
+                if spinners.exists and not d(text=want_type).exists:
+                    spinners[0].click()
+                    time.sleep(0.4)
+                    if d(text=want_type).exists:
+                        d(text=want_type).click()
+                        time.sleep(0.4)
+
+                # Ưu tiên điền theo resourceId chuẩn của Postern, fallback theo index
                 edits = d(className="android.widget.EditText")
-                if edits.count >= 3:
+                name_ed = d(resourceId="com.tunnelworkshop.postern:id/proxyname")
+                addr_ed = d(resourceId="com.tunnelworkshop.postern:id/address")
+                port_ed = d(resourceId="com.tunnelworkshop.postern:id/port")
+                user_ed = d(resourceId="com.tunnelworkshop.postern:id/username")
+                pwd_ed = d(resourceId="com.tunnelworkshop.postern:id/password")
+
+                if addr_ed.exists and port_ed.exists:
+                    if name_ed.exists and not (name_ed.get_text() or "").strip():
+                        name_ed.set_text("Proxy1")
+                    addr_ed.click(); time.sleep(0.1); addr_ed.clear_text(); addr_ed.set_text(host)
+                    port_ed.click(); time.sleep(0.1); port_ed.clear_text(); port_ed.set_text(str(port))
+                    if user_ed.exists and pwd_ed.exists:
+                        if user and pwd:
+                            user_ed.click(); time.sleep(0.1); user_ed.clear_text(); user_ed.set_text(user)
+                            pwd_ed.click(); time.sleep(0.1); pwd_ed.clear_text(); pwd_ed.set_text(pwd)
+                        else:
+                            user_ed.clear_text()
+                            pwd_ed.clear_text()
+                elif edits.count >= 3:
                     if edits[0].get_text() == "":
                         edits[0].set_text("Proxy1")
                         time.sleep(0.1)
-                    edits[1].click()
-                    time.sleep(0.1)
-                    edits[1].clear_text()
-                    time.sleep(0.1)
-                    edits[1].set_text(host)
-                    time.sleep(0.1)
-
-                    edits[2].click()
-                    time.sleep(0.1)
-                    edits[2].clear_text()
-                    time.sleep(0.1)
-                    edits[2].set_text(str(port))
-                    time.sleep(0.1)
-
+                    edits[1].click(); time.sleep(0.1); edits[1].clear_text(); time.sleep(0.1); edits[1].set_text(host); time.sleep(0.1)
+                    edits[2].click(); time.sleep(0.1); edits[2].clear_text(); time.sleep(0.1); edits[2].set_text(str(port)); time.sleep(0.1)
                     if edits.count >= 5:
                         if user and pwd:
-                            edits[3].click()
-                            time.sleep(0.1)
-                            edits[3].clear_text()
-                            time.sleep(0.1)
-                            edits[3].set_text(user)
-                            time.sleep(0.1)
-
-                            edits[4].click()
-                            time.sleep(0.1)
-                            edits[4].clear_text()
-                            time.sleep(0.1)
-                            edits[4].set_text(pwd)
-                            time.sleep(0.1)
+                            edits[3].click(); time.sleep(0.1); edits[3].clear_text(); time.sleep(0.1); edits[3].set_text(user); time.sleep(0.1)
+                            edits[4].click(); time.sleep(0.1); edits[4].clear_text(); time.sleep(0.1); edits[4].set_text(pwd); time.sleep(0.1)
                         else:
                             edits[3].clear_text()
                             edits[4].clear_text()
+                else:
+                    raise RuntimeError("Không tìm thấy ô nhập Proxy trong Postern")
 
-                    # Ẩn bàn phím qua adb keyevent
-                    subprocess.run([adb_bin, "-s", device_id, "shell", "input", "keyevent", "111"], capture_output=True, timeout=1)
-                    time.sleep(0.3)
+                # Ẩn bàn phím qua adb keyevent
+                subprocess.run([adb_bin, "-s", device_id, "shell", "input", "keyevent", "111"], capture_output=True, timeout=1)
+                time.sleep(0.3)
 
-                    btn_save = d(text="Save") or d.xpath("//*[contains(@text, 'Save')]")
-                    if btn_save.exists:
-                        btn_save.click()
-                    time.sleep(1.0)
-                    print(f"✅ Đã nạp thành công Proxy mới vào Postern: {host}:{port}")
+                save_btn = d(resourceId="com.tunnelworkshop.postern:id/save_proxy")
+                if save_btn.exists:
+                    save_btn.click()
+                elif d(text="Save").exists:
+                    d(text="Save").click()
+                elif d.xpath("//*[contains(@text, 'Save')]").exists:
+                    d.xpath("//*[contains(@text, 'Save')]").click()
+                time.sleep(0.8)
+                print(f"✅ Đã nạp thành công Proxy mới vào Postern: {host}:{port}")
+
+                # 3.5 Đảm bảo Rules -> Match All -> Proxy/Tunnel (bắt buộc cho bản Postern cài mới)
+                ensure_postern_match_all_rule(d)
 
                 # 4. Khởi động lại VPN để chắc chắn ăn IP mới
                 d.click(30, 95)
@@ -172,44 +198,52 @@ def rotate_proxy_and_update_postern(device_id: str = "127.0.0.1:5555", proxy_idx
                     time.sleep(0.5)
 
                 if d(text="VPN On").exists:
-                    subprocess.run([adb_bin, "-s", device_id, "shell", "input", "tap", "240", "857"], capture_output=True, timeout=2)
-                    time.sleep(1.2)
+                    d(text="VPN On").click()
+                    time.sleep(0.8)
+                    dismiss_postern_android14_dialogs(d)
                     print("✅ Đã kích hoạt VPN On!")
                 else:
                     subprocess.run([adb_bin, "-s", device_id, "shell", "input", "keyevent", "4"], capture_output=True, timeout=1)
 
                 # Ẩn Postern về Home
                 subprocess.run([adb_bin, "-s", device_id, "shell", "input", "keyevent", "3"], capture_output=True, timeout=2)
+                result_box["ok"] = True
                 return True
             except Exception as ex:
                 if attempt == 1:
-                    time.sleep(1.5)
+                    time.sleep(1.0)
                     continue
                 print(f"⚠️ Lưu ý cấu hình Postern: {ex}")
                 subprocess.run([adb_bin, "-s", device_id, "shell", "input", "keyevent", "3"], capture_output=True, timeout=2)
                 return False
         return False
 
-    # Chạy cấu hình Postern trong Thread với timeout 20s tuyệt đối chống treo
+    # Chạy cấu hình Postern trong Thread với timeout 45s (đủ cho lần đầu cấp quyền Android 14 + sửa Rule)
     cfg_thread = threading.Thread(target=_do_config_postern, daemon=True)
     cfg_thread.start()
-    cfg_thread.join(timeout=20)
+    cfg_thread.join(timeout=45)
     if cfg_thread.is_alive():
-        print(f"⚠️ [{device_id}] Cấu hình Postern vượt quá 20s -> Tự động bỏ qua để luồng tiếp tục chạy.")
+        print(f"⚠️ [{device_id}] Cấu hình Postern vượt quá 45s -> Chưa xác nhận được VPN.")
         subprocess.run([adb_bin, "-s", device_id, "shell", "input", "keyevent", "3"], capture_output=True, timeout=2)
+        return ""
 
-    # Kiểm tra IP thực tế qua curl/wget (timeout 6s)
-    try:
-        cmd = [adb_bin, "-s", device_id, "shell", "curl", "-s", "-m", "5", "http://api.ipify.org"]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=7)
-        curr_ip = (r.stdout or "").strip()
-        if curr_ip:
-            print(f"🌐 [IP XOAY THÀNH CÔNG] LDPlayer [{device_id}] đang hoạt động với IP: {curr_ip}")
-            return curr_ip
-    except Exception:
-        pass
+    if not result_box["ok"]:
+        print(f"⚠️ [{device_id}] Chưa cấu hình được Postern VPN -> Không thể xác nhận IP xoay.")
+        return ""
 
-    return px
+    # Kiểm tra IP thực tế qua curl (ưu tiên https://ipv4.webshare.io/, fallback http://api.ipify.org)
+    for ip_url in ("https://ipv4.webshare.io/", "http://api.ipify.org"):
+        try:
+            cmd = [adb_bin, "-s", device_id, "shell", "curl", "-s", "-m", "7", ip_url]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=9)
+            curr_ip = (r.stdout or "").strip()
+            if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", curr_ip):
+                print(f"🌐 [IP XOAY THÀNH CÔNG] LDPlayer [{device_id}] đang hoạt động với IP: {curr_ip}")
+                return curr_ip
+        except Exception:
+            pass
+
+    return redact_proxy_for_log(px)
 
 def login_and_appeal(acc: dict, device_id: str = "127.0.0.1:5555") -> str:
     email = acc.get("email", "")
@@ -358,13 +392,13 @@ def login_and_appeal(acc: dict, device_id: str = "127.0.0.1:5555") -> str:
         is_wrong_pwd = any(k in xml2 for k in [
             "mật khẩu bạn đã nhập không chính xác",
             "sai thông tin đăng nhập",
+            "tên người dùng hoặc mật khẩu không hợp lệ",
+            "thông tin đăng nhập không hợp lệ",
             "không chính xác",
-            "không hợp lệ",
             "sai mật khẩu",
             "incorrect password",
             "wrong password",
             "nhập mật khẩu hiện tại",
-            "tài khoản meta"
         ])
         if is_wrong_pwd:
             # Nếu mật khẩu có chứa ký tự shell # hoặc $, thử giải cứu bằng tiền tố trước dấu
@@ -440,9 +474,10 @@ def login_and_appeal(acc: dict, device_id: str = "127.0.0.1:5555") -> str:
         print("⚠️ Vẫn đang ở màn hình Đăng nhập, kiểm tra thông báo lỗi...")
         xml_err = d.dump_hierarchy().lower()
         if any(k in xml_err for k in ["sai thông tin", "không hợp lệ", "không chính xác", "sai mật khẩu"]):
-            btn_ok = d(text="OK") or d(text="Ok")
-            if btn_ok.exists:
-                btn_ok.click()
+            if d(text="OK").exists:
+                d(text="OK").click()
+            elif d(text="Ok").exists:
+                d(text="Ok").click()
             return "SAI_PASS"
         return "FAIL"
 

@@ -13,6 +13,7 @@ Tính năng chính:
 """
 import os
 import sys
+import json
 import time
 import secrets
 import subprocess
@@ -74,6 +75,20 @@ except Exception:
     pass
 
 
+# Đường dẫn ADB & module dùng chung
+SRC_DIR = PROJECT_ROOT / "src" / "faceautovn"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+from hotmail_otp import (
+    load_hotmail_records_from_file,
+    merge_hotmail_lines,
+    normalize_hotmail_line,
+    write_hotmail_template,
+)
+from ldplayer_paths import find_adb_path
+from proxy_utils import mask_secret, parse_proxy_endpoint, redact_proxy_for_log
+
+
 def read_proxy_lines() -> list[str]:
     if not PROXIES_FILE.exists():
         return []
@@ -88,16 +103,67 @@ def save_proxy_lines(lines: list[str]):
 def read_hotmail_lines() -> list[str]:
     if not HOTMAIL_FILE.exists():
         return []
-    return [l.strip() for l in HOTMAIL_FILE.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")]
+    res = []
+    for raw in HOTMAIL_FILE.read_text(encoding="utf-8").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        norm = normalize_hotmail_line(s)
+        res.append(norm if norm else s)
+    return res
 
 
 def save_hotmail_lines(lines: list[str]):
     HOTMAIL_FILE.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
-# Đường dẫn ADB
-ADB_PATH = Path(r"D:\LDPlayer\LDPlayer9\adb.exe")
-if not ADB_PATH.exists():
-    ADB_PATH = PROJECT_ROOT / "scrcpy-win64-v3.3.1" / "adb.exe"
+
+def safe_proxy_display(entry: str) -> str:
+    """Hiển thị proxy an toàn trên GUI/Log, ẩn mật khẩu và API key nhạy cảm."""
+    s = (entry or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    for pf in ("kiot-socks5:", "kiot:", "tm-socks5:", "tm:", "ww:", "shoplike:"):
+        if low.startswith(pf):
+            return f"{s.split(':', 1)[0]}:***"
+    if s.startswith("UK-"):
+        return "UK-***"
+    return redact_proxy_for_log(s)
+
+ADB_PATH = find_adb_path(PROJECT_ROOT)
+
+
+def detect_online_ld_device(preferred: str = "127.0.0.1:5555") -> str | None:
+    """Tìm thiết bị LDPlayer đang online qua ADB (hỗ trợ mọi tab 0, 1, 2...)."""
+    try:
+        r = subprocess.run([str(ADB_PATH), "devices"], capture_output=True, text=True, timeout=5)
+        lines = (r.stdout or "").splitlines()[1:]
+        online = [ln.strip().split()[0] for ln in lines if len(ln.strip().split()) >= 2 and ln.strip().split()[1] == "device"]
+        if not online:
+            for port in (5555, 5557):
+                try:
+                    subprocess.run([str(ADB_PATH), "connect", f"127.0.0.1:{port}"], capture_output=True, timeout=2)
+                except Exception:
+                    pass
+            r2 = subprocess.run([str(ADB_PATH), "devices"], capture_output=True, text=True, timeout=5)
+            lines = (r2.stdout or "").splitlines()[1:]
+            online = [ln.strip().split()[0] for ln in lines if len(ln.strip().split()) >= 2 and ln.strip().split()[1] == "device"]
+
+        if not online:
+            return None
+        normalized = []
+        for dev in online:
+            if dev.startswith("emulator-") and dev.split("-", 1)[1].isdigit():
+                tcp_dev = f"127.0.0.1:{int(dev.split('-', 1)[1]) + 1}"
+                if tcp_dev in online:
+                    normalized.append(tcp_dev)
+                    continue
+            normalized.append(dev)
+        if preferred in normalized:
+            return preferred
+        return normalized[0]
+    except Exception:
+        return None
 
 
 def check_uid_live_api(uid: str) -> str:
@@ -199,6 +265,7 @@ def parse_account_line(line: str) -> dict:
     """
     parts = [p.strip() for p in line.strip().split("|")]
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ig_username = ""
 
     if parts and "@" in parts[0]:
         email = parts[0]
@@ -224,7 +291,9 @@ def parse_account_line(line: str) -> dict:
         reg_date = parts[7] if len(parts) > 7 and parts[7] else now_str
         last_check = parts[8] if len(parts) > 8 else ""
         appeal_status = parts[9] if len(parts) > 9 and parts[9] else ""
-        if not appeal_status:
+        if status == "DIE" and (not appeal_status or "LIVE" in appeal_status.upper()):
+            appeal_status = "CHƯA KHÁNG"
+        elif not appeal_status:
             appeal_status = "N/A - LIVE" if status == "LIVE" else "CHƯA KHÁNG"
         ig_username = parts[10] if len(parts) > 10 else ""
         if not ig_username and uid.upper().startswith("IG_"):
@@ -605,7 +674,7 @@ class QuickLoginWorker(QThread):
                 if inputs.count == 1:
                     # Màn hình chỉ có 1 ô nhập: Đây là ô mật khẩu của tài khoản đang lưu
                     # Nếu tên tài khoản hiển thị không phải tài khoản cần login, bấm "Thử cách khác"
-                    user_name = self.acc.get("name", "")
+                    user_name = self.acc.get("fullname") or self.acc.get("name", "")
                     name_parts = [p.lower() for p in user_name.split() if len(p) >= 3]
                     is_same_account = any(part in x_screen for part in name_parts) if name_parts else False
 
@@ -681,7 +750,13 @@ class QuickLoginWorker(QThread):
                 x = d.dump_hierarchy().lower()
 
                 # A. Phát hiện lỗi sai mật khẩu
-                if "mật khẩu bạn đã nhập không chính xác" in x or "sai thông tin đăng nhập" in x or "không hợp lệ" in x:
+                if any(k in x for k in (
+                    "mật khẩu bạn đã nhập không chính xác",
+                    "sai thông tin đăng nhập",
+                    "tên người dùng hoặc mật khẩu không hợp lệ",
+                    "thông tin đăng nhập không hợp lệ",
+                    "sai mật khẩu",
+                )):
                     # Kiểm tra xem mật khẩu có ký tự # hoặc $ (lỗi shell cũ làm cắt cụt)
                     if "#" in pwd or "$" in pwd:
                         prefix_pwd = pwd.split("#")[0].split("$")[0]
@@ -708,9 +783,22 @@ class QuickLoginWorker(QThread):
                     self.finished.emit(False, f"Facebook báo: Sai mật khẩu hoặc thông tin đăng nhập cho tài khoản {email}!")
                     return
 
+                # A.5 Nếu tài khoản dừng ở màn hình nhập OTP email và có sẵn mã OTP -> tự điền & gửi
+                saved_otp = (self.acc.get("otp") or "").strip()
+                if saved_otp:
+                    try:
+                        from reg_fb_lite import is_otp_confirmation_screen, enter_and_submit_otp_code
+                        if is_otp_confirmation_screen(d, x):
+                            print(f"📩 Tự động nhập lại mã OTP đã lưu ({saved_otp}) cho {email}...")
+                            enter_and_submit_otp_code(d, self.device_id, saved_otp)
+                            time.sleep(2.5)
+                            continue
+                    except Exception:
+                        pass
+
                 # B. Màn hình Checkpoint 282 hoặc 956
                 if "vô hiệu hóa" in x or "xác nhận danh tính" in x or "tải ảnh tự chụp" in x or "phản đối quyết định" in x:
-                    self.finished.emit(True, f"Đăng nhập thành công nhưng tài khoản {email} đang ở CHECKPOINT 282! Màn hình máy ảo đã sẵn sàng để kháng.")
+                    self.finished.emit(True, f"Đăng nhập thành công nhưng tài khoản {email} đang ở CHECKPOINT 282! Màn hình máy ảo đã sẵn sàng để thao tác.")
                     return
 
                 # C. Phát hiện lỗi "Không thể đăng nhập" / "Đã xảy ra lỗi không mong muốn"
@@ -728,9 +816,9 @@ class QuickLoginWorker(QThread):
                         self.finished.emit(False, f"Facebook Lite báo: Không thể đăng nhập {email} (Lỗi không mong muốn hoặc tài khoản chưa kích hoạt trên Facebook)!")
                         return
 
-                # D. Màn hình Captcha bảo mật đăng nhập
-                if "ký tự mà bạn nhìn thấy" in x or "captcha" in x or "người thật thực hiện" in x:
-                    self.finished.emit(True, f"Tài khoản {email} yêu cầu nhập mã CAPTCHA bảo mật để đăng nhập! Vui lòng xem màn hình LDPlayer.")
+                # D. Màn hình Captcha / Xác minh người thật -> dừng lại để người dùng trực tiếp xử lý trên LDPlayer
+                if "ký tự mà bạn nhìn thấy" in x or "captcha" in x or "người thật" in x or "confirm you're human" in x:
+                    self.finished.emit(True, f"Tài khoản {email} yêu cầu xác minh người thật / CAPTCHA! Vui lòng thao tác trực tiếp trên màn hình LDPlayer.")
                     return
 
                 # E. Vào được bên trong (Bảng feed, popup lưu thông tin...)
@@ -923,7 +1011,7 @@ class ProxyCheckWorker(QThread):
                         if val:
                             self.kiot_keys_map[val] = k_item
             except Exception as ex:
-                print(f"⚠️ Lỗi kết nối Kiot API Token: {ex}")
+                print(f"⚠️ Lỗi kết nối Kiot API Token: {mask_secret(str(ex), self.kiot_token)}")
 
         for idx, entry in enumerate(self.proxy_list):
             info = self.check_one_proxy(entry)
@@ -944,8 +1032,10 @@ class ProxyCheckWorker(QThread):
         if not entry:
             return info
 
-        if entry.lower().startswith("kiot:"):
-            info["type"] = "KiotProxy"
+        lower = entry.lower()
+        if lower.startswith(("kiot:", "kiot-socks5:")):
+            use_socks5 = lower.startswith("kiot-socks5:")
+            info["type"] = "KiotProxy (SOCKS5)" if use_socks5 else "KiotProxy"
             key = entry.split(":", 1)[1].strip()
             info["key"] = key
 
@@ -972,7 +1062,7 @@ class ProxyCheckWorker(QThread):
                     d = r.get("data", {})
                     ip_exp = d.get("expirationAt")
                     ip_exp_str = datetime.fromtimestamp(ip_exp / 1000).strftime("%Y-%m-%d %H:%M") if ip_exp else "N/A"
-                    info["ip"] = d.get("http") or d.get("realIpAddress", "N/A")
+                    info["ip"] = (d.get("socks5") if use_socks5 else d.get("http")) or d.get("http") or d.get("realIpAddress", "N/A")
                     info["location"] = (d.get("location") or "N/A").title()
                     info["ip_expiration"] = f"{ip_exp_str} (TTL 30p)"
                     info["ttc"] = f"{d.get('ttc', 0)}s"
@@ -992,17 +1082,18 @@ class ProxyCheckWorker(QThread):
                         info["status"] = "🟡 Sẵn sàng kích hoạt"
                         info["ip_expiration"] = "Chưa kết nối"
             except Exception as e:
-                info["status"] = f"⚠️ Lỗi mạng ({e})"
+                info["status"] = f"⚠️ Lỗi mạng ({mask_secret(str(e), key)})"
 
-        elif entry.lower().startswith("tm:"):
-            info["type"] = "TMProxy"
+        elif lower.startswith(("tm:", "tm-socks5:")):
+            use_socks5 = lower.startswith("tm-socks5:")
+            info["type"] = "TMProxy (SOCKS5)" if use_socks5 else "TMProxy"
             key = entry.split(":", 1)[1].strip()
             info["key"] = key
             try:
                 r = requests.post("https://tmproxy.com/api/proxy/get-current-proxy", json={"api_key": key}, timeout=5).json()
                 if r.get("code") == 0:
                     d = r.get("data", {})
-                    info["ip"] = d.get("https", "N/A")
+                    info["ip"] = (d.get("socks5") if use_socks5 else d.get("https")) or d.get("https", "N/A")
                     info["location"] = (d.get("location_name") or "N/A").title()
                     info["key_expiration"] = d.get("expired_at", "N/A")
                     info["ip_expiration"] = "Theo gói TM"
@@ -1013,22 +1104,71 @@ class ProxyCheckWorker(QThread):
                     info["key_expiration"] = "N/A"
                     info["ip_expiration"] = "N/A"
             except Exception as e:
-                info["status"] = f"⚠️ Lỗi: {e}"
+                info["status"] = f"⚠️ Lỗi: {mask_secret(str(e), key)}"
 
-        elif ":" in entry:
-            parts = [p.strip() for p in entry.split(":")]
-            host = parts[0]
-            port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 80
-            info["type"] = "Proxy Quốc Tế" if len(parts) >= 4 else "IP:Port Tĩnh"
-            info["ip"] = f"{host}:{port}"
-            info["key_expiration"] = "Vô hạn"
-            info["ip_expiration"] = "Quốc tế"
+        elif lower.startswith("ww:") or entry.startswith("UK-"):
+            info["type"] = "WWProxy"
+            key = entry.split(":", 1)[1].strip() if lower.startswith("ww:") else entry
+            info["key"] = key
             try:
-                import socket
-                with socket.create_connection((host, port), timeout=3.5):
-                    info["status"] = "🟢 Sẵn sàng"
-            except Exception:
-                info["status"] = "🔴 Không kết nối"
+                r = requests.get(f"https://wwproxy.com/api/client/proxy/current?key={key}", timeout=5).json()
+                d = r.get("data") or {}
+                if d.get("proxy"):
+                    info["ip"] = d.get("proxy")
+                    info["location"] = (d.get("provinceName") or d.get("location") or "VN").title()
+                    info["key_expiration"] = d.get("expiredTime", "Khả Dụng")
+                    info["ip_expiration"] = "Theo gói WW"
+                    info["ttc"] = f"{d.get('nextChange', 0)}s"
+                    info["status"] = "🟢 Đang hoạt động"
+                else:
+                    info["status"] = f"🟡 {r.get('message', 'Chưa kích hoạt')}"
+            except Exception as e:
+                info["status"] = f"⚠️ Lỗi: {mask_secret(str(e), key)}"
+
+        elif lower.startswith("shoplike:"):
+            info["type"] = "ShopLike"
+            key = entry.split(":", 1)[1].strip()
+            info["key"] = key
+            try:
+                r = requests.get(f"http://proxy.shoplike.vn/Api/getCurrentProxy?access_token={key}", timeout=5).json()
+                d = r.get("data") or {}
+                if d.get("proxy"):
+                    info["ip"] = d.get("proxy")
+                    info["location"] = (d.get("location") or "VN").title()
+                    info["key_expiration"] = "Theo gói ShopLike"
+                    info["ip_expiration"] = "Xoay"
+                    info["ttc"] = f"{d.get('nextChange', 0)}s"
+                    info["status"] = "🟢 Đang hoạt động"
+                else:
+                    info["status"] = f"🟡 {r.get('mess', r.get('message', 'Chưa kích hoạt'))}"
+            except Exception as e:
+                info["status"] = f"⚠️ Lỗi: {mask_secret(str(e), key)}"
+
+        else:
+            parsed_px = parse_proxy_endpoint(entry)
+            if parsed_px:
+                host = parsed_px["host"]
+                port = int(parsed_px["port"])
+                if "webshare.io" in host.lower():
+                    info["type"] = "Webshare Dân Cư (SOCKS5)" if parsed_px["scheme"] == "socks5" else "Webshare Dân Cư (HTTP)"
+                    info["key_expiration"] = "Theo gói GB"
+                    info["ip_expiration"] = "Xoay Sticky mỗi vòng" if "-auto" in entry.lower() else "Sticky / Xoay"
+                else:
+                    if parsed_px["scheme"] == "socks5":
+                        info["type"] = "SOCKS5 Proxy"
+                    elif parsed_px["user"]:
+                        info["type"] = "HTTP Proxy (Auth)"
+                    else:
+                        info["type"] = "IP:Port Tĩnh"
+                    info["key_expiration"] = "Vô hạn"
+                    info["ip_expiration"] = "Tĩnh / Cố định"
+                info["ip"] = f"{host}:{port}"
+                try:
+                    import socket
+                    with socket.create_connection((host, port), timeout=3.5):
+                        info["status"] = "🟢 Sẵn sàng"
+                except Exception:
+                    info["status"] = "🔴 Không kết nối"
 
         return info
 
@@ -1185,6 +1325,13 @@ class ProxyManagerDialog(QDialog):
     def save_kiot_token(self):
         tok = self.inp_kiot_token.text().strip()
         self.kiot_token = tok
+        if self.settings_file.exists():
+            try:
+                existing = json.loads(self.settings_file.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    self.app_settings = existing
+            except Exception:
+                pass
         self.app_settings["KIOT_API_TOKEN"] = tok
         try:
             self.settings_file.write_text(json.dumps(self.app_settings, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1200,9 +1347,28 @@ class ProxyManagerDialog(QDialog):
 
         for idx, entry in enumerate(self.proxies):
             self.table.setItem(idx, 0, QTableWidgetItem(str(idx + 1)))
-            p_type = "KiotProxy" if entry.lower().startswith("kiot:") else ("TMProxy" if entry.lower().startswith("tm:") else "IP:Port")
+            low = entry.lower()
+            if low.startswith("kiot-socks5:"):
+                p_type = "KiotProxy (SOCKS5)"
+            elif low.startswith("kiot:"):
+                p_type = "KiotProxy"
+            elif low.startswith("tm-socks5:"):
+                p_type = "TMProxy (SOCKS5)"
+            elif low.startswith("tm:"):
+                p_type = "TMProxy"
+            elif low.startswith("ww:") or entry.startswith("UK-"):
+                p_type = "WWProxy"
+            elif low.startswith("shoplike:"):
+                p_type = "ShopLike"
+            elif "webshare.io" in low:
+                p_type = "Webshare Dân Cư (SOCKS5)" if low.startswith("socks5") else "Webshare Dân Cư (HTTP)"
+            elif low.startswith("socks5"):
+                p_type = "SOCKS5 Proxy"
+            else:
+                parsed_px = parse_proxy_endpoint(entry)
+                p_type = "HTTP Proxy" if (parsed_px and parsed_px["user"]) else "IP:Port"
             self.table.setItem(idx, 1, QTableWidgetItem(p_type))
-            self.table.setItem(idx, 2, QTableWidgetItem(entry))
+            self.table.setItem(idx, 2, QTableWidgetItem(safe_proxy_display(entry)))
             self.table.setItem(idx, 3, QTableWidgetItem("Đang kiểm tra..."))
             self.table.setItem(idx, 4, QTableWidgetItem("-"))
             self.table.setItem(idx, 5, QTableWidgetItem("-"))
@@ -1290,7 +1456,7 @@ class HotmailConfigDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("📬 Cấu Hình Kho Tài Khoản Hotmail OAuth2")
-        self.resize(800, 560)
+        self.resize(920, 630)
         self.setStyleSheet("""
             QDialog { background-color: #0f172a; color: #f8fafc; }
             QLabel { color: #e2e8f0; font-size: 13px; }
@@ -1307,7 +1473,7 @@ class HotmailConfigDialog(QDialog):
         title_box = QVBoxLayout()
         lbl_h1 = QLabel("📬 CẤU HÌNH KHO HOTMAIL OAUTH2 (ĐỌC OTP TỰ ĐỘNG)")
         lbl_h1.setStyleSheet("font-size: 16px; font-weight: bold; color: #a855f7;")
-        lbl_sub = QLabel("Hệ thống tự động dùng Hotmail OAuth2 để đăng ký nick Facebook Lite và đọc mã OTP trực tiếp.")
+        lbl_sub = QLabel("Hỗ trợ dán tự do từ shop hoặc tải File Mẫu Chuẩn (.xlsx / .txt) rồi Import hàng loạt, tự lọc trùng & sửa lỗi định dạng.")
         lbl_sub.setStyleSheet("font-size: 12px; color: #94a3b8;")
         title_box.addWidget(lbl_h1)
         title_box.addWidget(lbl_sub)
@@ -1323,36 +1489,59 @@ class HotmailConfigDialog(QDialog):
         top_row.addWidget(card_stock)
         layout.addLayout(top_row)
 
-        # Notice fallback
+        # Notice fallback & fixed template bar
         notice = QFrame()
         notice.setStyleSheet("background-color: #1e1b4b; border: 1px solid #4338ca; border-radius: 8px; padding: 10px;")
         nv = QVBoxLayout(notice)
-        lbl_n1 = QLabel("<b>💡 Cơ chế hoạt động thông minh:</b>")
+        lbl_n1 = QLabel("<b>💡 Tải Mẫu Cố Định & Import Thông Minh:</b>")
         lbl_n1.setStyleSheet("color: #a5b4fc; font-size: 13px;")
-        lbl_n2 = QLabel("• Tool sẽ ưu tiên lấy lần lượt tài khoản Hotmail trong file <b>hotmail_list.txt</b> để reg nick.\n"
-                        "• Khi kho Hotmail hết hoặc chưa nạp, hệ thống <b>tự động chuyển sang Tempmail API (nghienplus.io.vn) miễn phí</b> để quá trình Reg nick không bao giờ bị dừng lại!")
+        lbl_n2 = QLabel(
+            "• Nên bấm <b>📥 Tải File Mẫu Chuẩn</b> (Excel <code>.xlsx</code> hoặc <code>.txt</code>) làm khuôn cố định, điền/dán cột vào rồi bấm <b>📤 Import File Mail</b>.\n"
+            "• Nếu dán file từ shop (<code>email\\temail|pass|token</code>, thiếu Client ID, dấu <code>;</code>, <code>,</code>, lệch cột), hệ thống tự chuẩn hóa về <code>email|pass|refresh_token|client_id</code>.\n"
+            "• Khi kho Hotmail hết, hệ thống tự động chuyển sang <b>Tempmail API</b> để không gián đoạn luồng Reg."
+        )
         lbl_n2.setStyleSheet("color: #c7d2fe; font-size: 12px; line-height: 1.4;")
         nv.addWidget(lbl_n1)
         nv.addWidget(lbl_n2)
         layout.addWidget(notice)
 
+        # Template & File Import Action Bar
+        tmpl_row = QHBoxLayout()
+        btn_dl_tmpl = QPushButton("📥 Tải File Mẫu Chuẩn (.xlsx / .txt)")
+        btn_dl_tmpl.setStyleSheet("background-color: #0284c7; color: white;")
+        btn_dl_tmpl.clicked.connect(self.download_template_file)
+        tmpl_row.addWidget(btn_dl_tmpl)
+
+        btn_imp_file = QPushButton("📤 Import File Mail (.xlsx / .txt / .csv)")
+        btn_imp_file.setStyleSheet("background-color: #059669; color: white;")
+        btn_imp_file.clicked.connect(self.import_from_file)
+        tmpl_row.addWidget(btn_imp_file)
+
+        btn_preview = QPushButton("✨ Chuẩn Hóa Ô Dán")
+        btn_preview.setStyleSheet("background-color: #d97706; color: white;")
+        btn_preview.clicked.connect(self.preview_normalize_text)
+        tmpl_row.addWidget(btn_preview)
+
+        tmpl_row.addStretch()
+        layout.addLayout(tmpl_row)
+
         # Input Area
-        lbl_input = QLabel("<b>➕ Dán danh sách tài khoản Hotmail cần nạp thêm (Mỗi dòng 1 nick):</b>")
+        lbl_input = QLabel("<b>➕ Hoặc dán trực tiếp danh sách tài khoản Hotmail vào đây (Mỗi dòng 1 nick):</b>")
         lbl_input.setStyleSheet("color: #38bdf8;")
         layout.addWidget(lbl_input)
 
         self.txt_input = QPlainTextEdit()
-        self.txt_input.setPlaceholderText("Định dạng chuẩn Hotmail OAuth2:\nemail|password|refresh_token|client_id\n\nVí dụ:\ncuongfb2001@hotmail.com|Matkhau123|M.C531_BAY.0.U.-C...|0000000040170455\n...")
+        self.txt_input.setPlaceholderText("Định dạng chuẩn Hotmail OAuth2:\nemail|password|refresh_token|client_id\n\nVí dụ:\nmailcuaBan@hotmail.com|Matkhau123|M.C531_BAY.0.U.-C...|0000000040170455\n...")
         layout.addWidget(self.txt_input)
 
-        # Buttons
+        # Bottom Buttons
         btn_row = QHBoxLayout()
-        btn_add = QPushButton("➕ Nạp Thêm Vào Kho Hotmail")
+        btn_add = QPushButton("➕ Nạp Từ Ô Dán Vào Kho")
         btn_add.setStyleSheet("background-color: #7c3aed; color: white;")
         btn_add.clicked.connect(self.add_hotmails)
         btn_row.addWidget(btn_add)
 
-        btn_dedup = QPushButton("🧹 Lọc Xóa Trùng Lặp")
+        btn_dedup = QPushButton("🧹 Lọc & Chuẩn Hóa Kho")
         btn_dedup.setStyleSheet("background-color: #334155; color: #f8fafc;")
         btn_dedup.clicked.connect(self.dedup_hotmails)
         btn_row.addWidget(btn_dedup)
@@ -1375,31 +1564,110 @@ class HotmailConfigDialog(QDialog):
         lines = read_hotmail_lines()
         self.lbl_stock.setText(f"{len(lines)} NICK")
 
+    def download_template_file(self):
+        default_path = PROJECT_ROOT / "Mau_Import_Hotmail_Chuan.xlsx"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Lưu File Mẫu Import Hotmail Chuẩn",
+            str(default_path),
+            "Excel Mẫu Chuẩn (*.xlsx);;Text Mẫu Chuẩn (*.txt)",
+        )
+        if not file_path:
+            return
+        try:
+            saved_p = write_hotmail_template(Path(file_path))
+            QMessageBox.information(
+                self,
+                "Đã tải File Mẫu Chuẩn",
+                f"Đã tạo File Mẫu Chuẩn tại:\n{saved_p}\n\n"
+                f"Cấu trúc 4 cột chuẩn: Email | Mật Khẩu | Refresh Token | Client ID.\n"
+                f"Sau khi điền xong bạn bấm nút '📤 Import File Mail' để nạp thẳng vào kho!",
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi tạo file mẫu", f"Không thể lưu file mẫu: {e}")
+
+    def import_from_file(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Chọn File Mail Cần Import (.xlsx / .txt / .csv)",
+            str(PROJECT_ROOT),
+            "File Mail (*.xlsx *.txt *.csv *.tsv);;Excel Files (*.xlsx);;Text / CSV (*.txt *.csv)",
+        )
+        if not file_path:
+            return
+        try:
+            incoming, skipped_invalid = load_hotmail_records_from_file(Path(file_path))
+            merged, added, dup = merge_hotmail_lines(read_hotmail_lines(), incoming)
+            save_hotmail_lines(merged)
+            self.update_stock_display()
+            QMessageBox.information(
+                self,
+                "Import File Mail Hoàn Tất",
+                f"✅ Đã thêm mới: {added} nick sạch chuẩn (email|pass|token|client_id)\n"
+                f"♻️ Bỏ qua trùng lặp: {dup} nick\n"
+                f"⚠️ Bỏ qua dòng lỗi/không hợp lệ: {skipped_invalid} dòng\n"
+                f"📦 Tổng kho hiện tại: {len(merged)} nick",
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Lỗi Import File Mail", f"Không thể đọc file mail: {e}")
+
+    def preview_normalize_text(self):
+        raw = self.txt_input.toPlainText().strip()
+        if not raw:
+            QMessageBox.warning(self, "Ô dán trống", "Vui lòng dán danh sách mail vào ô bên dưới trước khi chuẩn hóa!")
+            return
+        cleaned = []
+        skipped = 0
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            norm = normalize_hotmail_line(s)
+            if norm:
+                cleaned.append(norm)
+            else:
+                skipped += 1
+        self.txt_input.setPlainText("\n".join(cleaned))
+        QMessageBox.information(
+            self,
+            "Chuẩn Hóa Xem Trước",
+            f"Đã chuẩn hóa {len(cleaned)} dòng về đúng dạng email|pass|refresh_token|client_id!"
+            + (f"\n(Đã loại bỏ {skipped} dòng không hợp lệ)" if skipped else ""),
+        )
+
     def add_hotmails(self):
         raw = self.txt_input.toPlainText().strip()
         if not raw:
             QMessageBox.warning(self, "Chưa nhập nick", "Vui lòng dán ít nhất 1 dòng tài khoản Hotmail!")
             return
-        lines = [l.strip() for l in raw.splitlines() if l.strip() and not l.startswith("#")]
-        current = read_hotmail_lines()
-        current.extend(lines)
-        save_hotmail_lines(current)
+        lines = []
+        skipped = 0
+        for raw_line in raw.splitlines():
+            s = raw_line.strip()
+            if not s or s.startswith("#"):
+                continue
+            norm = normalize_hotmail_line(s)
+            if norm:
+                lines.append(norm)
+            else:
+                skipped += 1
+        merged, added, dup = merge_hotmail_lines(read_hotmail_lines(), lines)
+        save_hotmail_lines(merged)
         self.txt_input.clear()
-        QMessageBox.information(self, "Nạp thành công", f"Đã nạp thêm {len(lines)} nick Hotmail vào kho!")
+        msg = f"Đã chuẩn hóa và nạp thêm {added} nick Hotmail vào kho!"
+        if dup:
+            msg += f"\n(Bỏ qua {dup} nick đã có sẵn)"
+        if skipped:
+            msg += f"\n(Đã bỏ qua {skipped} dòng không hợp lệ)"
+        QMessageBox.information(self, "Nạp thành công", msg)
         self.update_stock_display()
 
     def dedup_hotmails(self):
         current = read_hotmail_lines()
-        seen = set()
-        unique = []
-        for l in current:
-            em = l.split("|")[0].strip().lower()
-            if em not in seen:
-                seen.add(em)
-                unique.append(l)
-        diff = len(current) - len(unique)
-        save_hotmail_lines(unique)
-        QMessageBox.information(self, "Lọc trùng hoàn tất", f"Đã loại bỏ {diff} nick trùng lặp! Còn lại {len(unique)} nick duy nhất.")
+        merged, _, _ = merge_hotmail_lines([], current)
+        diff = len(current) - len(merged)
+        save_hotmail_lines(merged)
+        QMessageBox.information(self, "Lọc trùng hoàn tất", f"Đã chuẩn hóa và loại bỏ {diff} nick trùng lặp! Còn lại {len(merged)} nick duy nhất.")
         self.update_stock_display()
 
 
@@ -1969,7 +2237,8 @@ class MultiTabRegDialog(QDialog):
             cmb_proxy.setView(QListView())
             cmb_proxy.addItem("⚡ [Tự động phân phối Proxy]", -1)
             for p_idx, p_entry in enumerate(self.proxies):
-                short_p = p_entry if len(p_entry) <= 32 else p_entry[:32] + "..."
+                disp = safe_proxy_display(p_entry)
+                short_p = disp if len(disp) <= 36 else disp[:36] + "..."
                 cmb_proxy.addItem(f"🔑 Proxy #{p_idx + 1} ({short_p})", p_idx)
 
             # Default select Proxy #(row % num_px + 1)
@@ -2112,12 +2381,19 @@ class MultiTabRegDialog(QDialog):
 
     def stop_all_threads(self):
         try:
-            subprocess.run('taskkill /F /FI "WINDOWTITLE eq FaceAutoVN*"', shell=True, capture_output=True)
+            subprocess.run('taskkill /F /T /FI "WINDOWTITLE eq FaceAutoVN - *"', shell=True, capture_output=True)
+            subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'reg_and_khang|reg_fb_lite|reg_ig_to_fb' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+                ],
+                capture_output=True, timeout=6,
+            )
         except Exception:
             pass
         for row in range(self.table.rowCount()):
             item = self.table.item(row, 6)
-            if item and "Đang chạy" in item.text():
+            if item and ("🟢" in item.text() or "Đang chạy" in item.text()):
                 it = QTableWidgetItem("⏹️ Đã dừng")
                 it.setForeground(QColor("#ef4444"))
                 self.table.setItem(row, 6, it)
@@ -3033,7 +3309,7 @@ class CheckLiveMainWindow(QMainWindow):
                 elif "ĐANG KHÁNG" in appeal_st:
                     appeal_badge = "⏳ ĐANG KHÁNG..."
                     appeal_color = QColor("#c084fc")
-                elif "LIVE" in appeal_st or status == "LIVE":
+                elif status == "LIVE":
                     appeal_badge = "🟢 LIVE (N/A)"
                     appeal_color = QColor("#10b981")
                 else:
@@ -3097,6 +3373,8 @@ class CheckLiveMainWindow(QMainWindow):
             self.btn_last.setEnabled(self.current_page < tp)
         finally:
             self._is_populating = False
+
+    populate_table = refresh_table
 
     # ==================== CONTEXT MENU & SHORTCUTS ====================
     def show_context_menu(self, pos):
@@ -3189,7 +3467,7 @@ class CheckLiveMainWindow(QMainWindow):
             if ok and new_pwd.strip():
                 acc["password"] = new_pwd.strip()
                 self.save_accounts_to_file()
-                self.populate_table()
+                self.refresh_table()
                 self.lbl_status_msg.setText(f"✏️ Đã đổi và lưu mật khẩu mới cho {target_name}!")
                 self.lbl_status_msg.setStyleSheet("color: #10b981; font-weight: bold;")
         elif act_open_fb and action == act_open_fb:
@@ -3292,6 +3570,9 @@ class CheckLiveMainWindow(QMainWindow):
                     acc["appeal_status"] = "🟢 ĐÃ VỀ (LIVE)"
                 elif not acc.get("appeal_status") or acc.get("appeal_status") == "CHƯA KHÁNG":
                     acc["appeal_status"] = "N/A - LIVE"
+            elif status == "DIE":
+                if not acc.get("appeal_status") or "LIVE" in acc.get("appeal_status", "").upper():
+                    acc["appeal_status"] = "CHƯA KHÁNG"
 
         if done % 5 == 0 or done == total:
             self.update_stats()
@@ -3327,6 +3608,8 @@ class CheckLiveMainWindow(QMainWindow):
         acc["last_check"] = now_str
         if status == "LIVE" and "ĐÃ KHÁNG" in acc.get("appeal_status", "").upper():
             acc["appeal_status"] = "🟢 ĐÃ VỀ (LIVE)"
+        elif status == "DIE" and (not acc.get("appeal_status") or "LIVE" in acc.get("appeal_status", "").upper()):
+            acc["appeal_status"] = "CHƯA KHÁNG"
         self.save_accounts_to_file()
         self.update_stats()
         self.refresh_table()
@@ -3374,12 +3657,12 @@ class CheckLiveMainWindow(QMainWindow):
 
         # Kiểm tra kết nối LDPlayer
         try:
-            r = subprocess.run([str(ADB_PATH), "devices"], capture_output=True, text=True, timeout=5)
-            if "127.0.0.1:5555" not in r.stdout and "emulator" not in r.stdout:
+            active_dev = detect_online_ld_device()
+            if not active_dev:
                 QMessageBox.critical(
                     self,
                     "Không tìm thấy LDPlayer",
-                    "Không phát hiện LDPlayer đang hoạt động (127.0.0.1:5555)!\n\nVui lòng khởi động LDPlayer trước khi chạy kháng 282.",
+                    "Không phát hiện LDPlayer nào đang hoạt động!\n\nVui lòng khởi động LDPlayer trước khi chạy kháng 282.",
                 )
                 return
         except Exception as e:
@@ -3389,7 +3672,7 @@ class CheckLiveMainWindow(QMainWindow):
         ans = QMessageBox.question(
             self,
             "Xác nhận Kháng 282",
-            f"Bạn có chắc muốn bắt đầu kháng 282 tự động cho {len(targets)} tài khoản đã chọn trên LDPlayer?\n\n"
+            f"Bạn có chắc muốn bắt đầu kháng 282 tự động cho {len(targets)} tài khoản đã chọn trên LDPlayer ({active_dev})?\n\n"
             f"Hệ thống sẽ tự động đăng nhập, giải Captcha bằng OMOCaptcha AI và nộp ảnh selfie.",
             QMessageBox.Yes | QMessageBox.No,
         )
@@ -3405,7 +3688,7 @@ class CheckLiveMainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.lbl_status_msg.setText("🚀 Đang khởi động luồng kháng 282...")
 
-        self.khang_worker = Khang282Worker(targets, self.all_accounts, device_id="127.0.0.1:5555")
+        self.khang_worker = Khang282Worker(targets, self.all_accounts, device_id=active_dev)
         self.khang_worker.progress.connect(self.on_khang_progress)
         self.khang_worker.log_msg.connect(lambda msg: self.lbl_status_msg.setText(msg))
         self.khang_worker.finished_all.connect(self.on_khang_finished)
@@ -3512,10 +3795,11 @@ class CheckLiveMainWindow(QMainWindow):
         acc = self.all_accounts[acc_idx]
         email = acc.get("email") or acc.get("uid", "")
 
-        self.lbl_status_msg.setText(f"⚡ Đang đăng nhập nhanh {email} vào LDPlayer...")
+        active_dev = detect_online_ld_device() or "127.0.0.1:5555"
+        self.lbl_status_msg.setText(f"⚡ Đang đăng nhập nhanh {email} vào LDPlayer ({active_dev})...")
         self.btn_quick_login.setEnabled(False)
 
-        self.login_worker = QuickLoginWorker(acc, device_id="127.0.0.1:5555", use_proxy=True)
+        self.login_worker = QuickLoginWorker(acc, device_id=active_dev, use_proxy=True)
         self.login_worker.finished.connect(lambda ok, msg: self.on_quick_login_finished(ok, msg, email))
         self.login_worker.password_corrected.connect(lambda uid, new_pwd: self.on_password_corrected(acc_idx, uid, new_pwd))
         self.login_worker.start()
@@ -3524,7 +3808,7 @@ class CheckLiveMainWindow(QMainWindow):
         if 0 <= acc_idx < len(self.all_accounts):
             self.all_accounts[acc_idx]["password"] = new_pwd
             self.save_accounts_to_file()
-            self.populate_table()
+            self.refresh_table()
             self.lbl_status_msg.setText(f"🔧 Đã sửa và lưu mật khẩu chuẩn cho UID {uid}!")
 
     def on_quick_login_finished(self, ok: bool, msg: str, email: str):
@@ -3605,8 +3889,14 @@ class CheckLiveMainWindow(QMainWindow):
         )
         if ans == QMessageBox.Yes:
             to_remove = set(die_indices)
-            self.all_accounts = [acc for i, acc in enumerate(self.all_accounts) if i not in to_remove]
-            self.selected_account_indices = {s for s in self.selected_account_indices if s not in to_remove}
+            index_map = {}
+            new_accounts = []
+            for old_idx, acc in enumerate(self.all_accounts):
+                if old_idx not in to_remove:
+                    index_map[old_idx] = len(new_accounts)
+                    new_accounts.append(acc)
+            self.all_accounts = new_accounts
+            self.selected_account_indices = {index_map[s] for s in self.selected_account_indices if s in index_map}
             self.save_accounts_to_file()
             self.apply_filters()
             self.update_selection_label()

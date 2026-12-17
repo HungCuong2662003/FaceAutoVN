@@ -12,6 +12,7 @@ Tích hợp:
 import os
 import re
 import sys
+import json
 import time
 import base64
 import random
@@ -29,11 +30,47 @@ if hasattr(sys.stdout, "reconfigure"):
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 SELFIE_DIR = PROJECT_ROOT / "selfie_photos"
-ADB_PATH = Path(r"D:\LDPlayer\LDPlayer9\adb.exe")
-if not ADB_PATH.exists():
-    ADB_PATH = PROJECT_ROOT / "scrcpy-win64-v3.3.1" / "adb.exe"
+SRC_DIR = PROJECT_ROOT / "src" / "faceautovn"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+from ldplayer_paths import find_adb_path
 
-OMO_API_KEY = os.environ.get("OMO_API_KEY", "")
+ADB_PATH = find_adb_path(PROJECT_ROOT)
+
+def _get_omo_api_key() -> str:
+    """Đọc OMO_API_KEY từ biến môi trường hoặc local_settings.json."""
+    key = os.environ.get("OMO_API_KEY", "").strip()
+    if key:
+        return key
+    local_p = PROJECT_ROOT / "local_settings.json"
+    if local_p.exists():
+        try:
+            key = str(json.loads(local_p.read_text(encoding="utf-8")).get("OMO_API_KEY", "")).strip()
+        except Exception:
+            key = ""
+    return key
+
+
+OMO_API_KEY = _get_omo_api_key()
+
+
+def safe_click(element, timeout: float = 0.5) -> bool:
+    """Click a uiautomator2 selector safely without raising if missing."""
+    try:
+        if element is not None and element.exists:
+            element.click(timeout=timeout)
+            return True
+    except BaseException:
+        pass
+    return False
+
+
+def click_first_existing(*selectors, timeout: float = 0.5) -> bool:
+    """Click the first uiautomator2 selector that actually exists on screen."""
+    for sel in selectors:
+        if safe_click(sel, timeout=timeout):
+            return True
+    return False
 
 
 def solve_image_captcha(image_path: Path) -> str:
@@ -42,6 +79,8 @@ def solve_image_captcha(image_path: Path) -> str:
     if not image_path.exists():
         return ""
 
+    api_key = _get_omo_api_key() or OMO_API_KEY
+
     with open(image_path, "rb") as f:
         img_b64 = base64.b64encode(f.read()).decode("utf-8")
 
@@ -49,7 +88,7 @@ def solve_image_captcha(image_path: Path) -> str:
     result_url = "https://api.omocaptcha.com/v2/getTaskResult"
 
     payload = {
-        "clientKey": OMO_API_KEY,
+        "clientKey": api_key,
         "task": {
             "type": "ImageToTextTask",
             "imageBase64": img_b64
@@ -63,7 +102,7 @@ def solve_image_captcha(image_path: Path) -> str:
         if task_id:
             for _ in range(15):
                 time.sleep(0.8)
-                r_res = requests.post(result_url, json={"clientKey": OMO_API_KEY, "taskId": task_id}, timeout=8).json()
+                r_res = requests.post(result_url, json={"clientKey": api_key, "taskId": task_id}, timeout=8).json()
                 if r_res.get("status") == "ready":
                     code = (r_res.get("solution") or {}).get("text", "").strip()
                     dur = round(time.time() - t0, 2)
@@ -90,20 +129,25 @@ def transform_selfie_image(in_path: Path, out_path: Path):
 
 
 def push_and_scan_selfie(device_id: str, local_path: Path) -> str:
-    """Đẩy ảnh vào /sdcard/DCIM/Camera/ và phát broadcast để thư viện nhận diện ngay."""
+    """Đẩy ảnh vào /sdcard/DCIM/Camera/ và kích hoạt quét MediaStore (Android 9 - 14) để thư viện nhận diện ngay."""
     adb_bin = str(ADB_PATH)
     remote_dir = "/sdcard/DCIM/Camera"
     subprocess.run([adb_bin, "-s", device_id, "shell", "mkdir", "-p", remote_dir], capture_output=True)
 
     ts = int(time.time() * 1000)
-    remote_path = f"{remote_dir}/selfie_{ts}.jpg"
+    filename = f"selfie_{ts}.jpg"
+    remote_path = f"{remote_dir}/{filename}"
+    emulated_path = f"/storage/emulated/0/DCIM/Camera/{filename}"
     subprocess.run([adb_bin, "-s", device_id, "push", str(local_path), remote_path], capture_output=True, timeout=10)
 
-    # Broadcast MediaStore Scanner
+    subprocess.run([
+        adb_bin, "-s", device_id, "shell", "content", "call",
+        "--uri", "content://media", "--method", "scan_file", "--arg", emulated_path
+    ], capture_output=True, timeout=8)
     subprocess.run([
         adb_bin, "-s", device_id, "shell", "am", "broadcast",
         "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-        "-d", f"file://{remote_path}"
+        "-d", f"file://{emulated_path}"
     ], capture_output=True, timeout=5)
     return remote_path
 
@@ -237,17 +281,28 @@ def handle_save_login_and_popups(d) -> bool:
         time.sleep(0.5)
         clicked = True
 
-    # 2. Popup cấp quyền hệ thống
-    if "cho phép" in xml_l or "allow" in xml_l:
-        allow_btn = d(text="CHO PHÉP") or d(text="Allow") or d(textContains="Cho phép")
-        if allow_btn.exists:
-            print("👉 Bấm Cho phép quyền...")
-            allow_btn.click()
-            time.sleep(1)
+    # 2. Popup cấp quyền hệ thống (Android 9 - Android 14)
+    if d(resourceId="com.android.permissioncontroller:id/continue_button").exists:
+        if safe_click(d(resourceId="com.android.permissioncontroller:id/continue_button")):
+            print("👉 Bấm Tiếp tục quyền Android 14...")
+            time.sleep(0.8)
             clicked = True
-        elif d(resourceId="com.android.packageinstaller:id/permission_allow_button").exists:
-            d(resourceId="com.android.packageinstaller:id/permission_allow_button").click()
-            time.sleep(1)
+    elif (
+        d(resourceId="com.android.permissioncontroller:id/permission_allow_button").exists
+        or d(resourceId="com.android.permissioncontroller:id/permission_allow_foreground_only_button").exists
+        or "cho phép" in xml_l
+        or "allow" in xml_l
+    ):
+        if click_first_existing(
+            d(resourceId="com.android.permissioncontroller:id/permission_allow_button"),
+            d(resourceId="com.android.permissioncontroller:id/permission_allow_foreground_only_button"),
+            d(resourceId="com.android.packageinstaller:id/permission_allow_button"),
+            d(text="CHO PHÉP"),
+            d(text="Allow"),
+            d(textContains="Cho phép"),
+        ):
+            print("👉 Bấm Cho phép quyền...")
+            time.sleep(0.8)
             clicked = True
 
     # 2.5 Popup giới hạn thao tác / Spam ("Bạn hiện không thể sử dụng tính năng này")
@@ -262,8 +317,25 @@ def handle_save_login_and_popups(d) -> bool:
         time.sleep(1)
         clicked = True
 
+    # Loại trừ tuyệt đối các màn hình đang điền form đăng ký (tên, ngày sinh, giới tính, mail, mật khẩu, OTP)
+    is_reg_form = any(k in xml_l for k in [
+        "ngày sinh", "bạn tên gì", "giới tính", "số di động", "chọn giới tính",
+        "tạo mật khẩu", "họ và tên", "email của bạn", "nhập địa chỉ email",
+        "what's your name", "what's your birthday", "what's your email",
+        "create a password", "confirmation code", "enter the confirmation code",
+        "nhập mã xác nhận", "mã xác nhận"
+    ])
+
     # 2.6 Popup Sai thông tin đăng nhập ("Tên người dùng hoặc mật khẩu không hợp lệ")
-    if any(k in xml_l for k in ["sai thông tin đăng nhập", "không hợp lệ", "sai mật khẩu", "invalid username", "incorrect password"]):
+    if not is_reg_form and any(k in xml_l for k in [
+        "sai thông tin đăng nhập",
+        "tên người dùng hoặc mật khẩu không hợp lệ",
+        "thông tin đăng nhập không hợp lệ",
+        "email hoặc số di động bạn nhập không kết nối với tài khoản nào",
+        "sai mật khẩu",
+        "invalid username",
+        "incorrect password",
+    ]):
         print("👉 Phát hiện dialog 'Sai thông tin đăng nhập' -> Bấm OK hoặc Back để đóng...")
         closed = False
         if d(text="OK").exists:
@@ -286,8 +358,6 @@ def handle_save_login_and_popups(d) -> bool:
     # 3. Popup 'Save login info?' / Lưu thông tin đăng nhập
     has_save_text = any(k in xml_l for k in ["save login info", "save your login info", "lưu thông tin đăng nhập", "nhớ thông tin đăng nhập", "save info"])
     has_save_viewgroups = ('[24,1088][352,1160]' in xml and '[368,1088][696,1160]' in xml)
-    # Loại trừ tuyệt đối các màn hình đang điền form đăng ký (tên, ngày sinh, giới tính, mail, mật khẩu)
-    is_reg_form = any(k in xml_l for k in ["ngày sinh", "bạn tên gì", "giới tính", "số di động", "chọn giới tính", "tạo mật khẩu", "họ và tên"])
     is_save_screen = not is_reg_form and (has_save_text or has_save_viewgroups) and not any(e in xml_l for e in ["lỗi", "error", "không thể", "sự cố", "sai thông tin", "không hợp lệ"])
     if is_save_screen:
         print("👉 Phát hiện màn hình 'Save login info' -> Bấm nút 'OK' (Lưu thông tin)...")
@@ -336,7 +406,10 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
         print(f"❌ Không tìm thấy ảnh chân dung mẫu trong {SELFIE_DIR}")
         return False
 
-    temp_transformed = PROJECT_ROOT / "temp_selfie_upload.jpg"
+    temp_dir = PROJECT_ROOT / "outputs"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    dev_tag = re.sub(r"[^a-zA-Z0-9]", "_", device_id or "default")
+    temp_transformed = temp_dir / f"temp_selfie_upload_{dev_tag}.jpg"
     photo_uploaded = False
     submitted = False
     t_start = time.time()
@@ -362,14 +435,10 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
         ):
             print("🎉 META ĐÃ XÁC NHẬN NỘP KHÁNG NGHỊ THÀNH CÔNG!")
             # Nếu có nút Done thì bấm Done để hoàn tất
-            btn_done = d(text="Done") or d(text="Xong")
-            if btn_done.exists:
-                btn_done.click()
+            if click_first_existing(d(text="Done"), d(text="Xong")):
                 time.sleep(2)
                 # Xử lý tiếp popup xác nhận "Log out?" nếu xuất hiện
-                btn_yes = d(text="Yes") or d(text="Có") or d(text="Log out") or d(text="Đăng xuất")
-                if btn_yes.exists:
-                    btn_yes.click()
+                if click_first_existing(d(text="Yes"), d(text="Có"), d(text="Log out"), d(text="Đăng xuất")):
                     time.sleep(1)
             return True
 
@@ -379,10 +448,7 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
             and (d(text="Yes").exists or d(text="Có").exists or d(text="Log out").exists or d(text="Đăng xuất").exists)
         ):
             print("🎉 PHÁT HIỆN POPUP 'LOG OUT?' SAU KHI NỘP ĐƠN -> META ĐÃ TIẾP NHẬN ĐƠN KHÁNG THÀNH CÔNG!")
-            btn_yes = d(text="Yes") or d(text="Có") or d(text="Log out") or d(text="Đăng xuất")
-            if btn_yes.exists:
-                btn_yes.click()
-            else:
+            if not click_first_existing(d(text="Yes"), d(text="Có"), d(text="Log out"), d(text="Đăng xuất")):
                 d.click(250, 550)
             time.sleep(2)
             return True
@@ -394,10 +460,7 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
             "sai thông tin đăng nhập", "không hợp lệ", "sai thông tin"
         ]):
             print("❌ Mật khẩu tài khoản không đúng hoặc đã bị đổi (Mật khẩu không chính xác)!")
-            btn_ok = d(text="OK") or d(text="Ok")
-            if btn_ok.exists:
-                btn_ok.click()
-            else:
+            if not click_first_existing(d(text="OK"), d(text="Ok")):
                 d.click(586, 663)
             return "SAI_PASS"
 
@@ -413,10 +476,11 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
             "we suspended your account"
         ]):
             print("👉 Phát hiện màn hình Đình chỉ tài khoản (Katana) -> Bấm 'Không đồng ý với quyết định' để bắt đầu kháng 282...")
-            btn_disagree = d(textContains="Không đồng ý với quyết định") or d(descriptionContains="Không đồng ý với quyết định") or d(textContains="Disagree")
-            if btn_disagree.exists:
-                btn_disagree.click()
-            else:
+            if not click_first_existing(
+                d(textContains="Không đồng ý với quyết định"),
+                d(descriptionContains="Không đồng ý với quyết định"),
+                d(textContains="Disagree"),
+            ):
                 d.click(360, 1150)
             time.sleep(3)
             continue
@@ -444,7 +508,7 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
         if is_confirm_human:
             print("👉 Phát hiện màn hình xác minh mở đầu -> Bấm 'Continue'...")
             # Quét tìm nút màu xanh động
-            screen_cap = PROJECT_ROOT / "temp_confirm_cap.png"
+            screen_cap = temp_dir / f"temp_confirm_cap_{dev_tag}.png"
             d.screenshot(str(screen_cap))
             btn_y = find_solid_blue_button_y(screen_cap, y_min=550, y_max=920)
             if btn_y:
@@ -480,7 +544,7 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
                 input_box = d(className="android.widget.EditText")
 
             print("👉 Phát hiện màn hình Captcha hình ảnh -> Chụp và giải bằng OMOCaptcha AI...")
-            screen_cap = PROJECT_ROOT / "temp_screen_cap.png"
+            screen_cap = temp_dir / f"temp_screen_cap_{dev_tag}.png"
             d.screenshot(str(screen_cap))
             im_screen = Image.open(screen_cap)
 
@@ -488,7 +552,7 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
             bounds = find_captcha_image_bounds(im_screen, xml)
             crop_captcha = im_screen.crop(bounds)
 
-            crop_file = PROJECT_ROOT / "temp_captcha_crop.png"
+            crop_file = temp_dir / f"temp_captcha_crop_{dev_tag}.png"
             crop_captcha.save(crop_file)
 
             raw_code = solve_image_captcha(crop_file)
@@ -546,10 +610,7 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
                 continue
             else:
                 print("⚠️ Chưa giải được Captcha, bấm 'Tạo mới' để đổi mã khác...")
-                btn_refresh = d(text="Tạo mới") or d(description="Tạo mới")
-                if btn_refresh.exists:
-                    btn_refresh.click()
-                else:
+                if not click_first_existing(d(text="Tạo mới"), d(description="Tạo mới")):
                     d.click(400, 738)
                 time.sleep(3)
                 continue
@@ -593,7 +654,7 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
         # 7. Ảnh đã hiển thị trên màn hình: Bấm Submit để nộp đơn kháng nghị lên Meta
         if photo_uploaded or has_submit_btn:
             submit_y = 1147
-            screen_cap = PROJECT_ROOT / "temp_submit_cap.png"
+            screen_cap = temp_dir / f"temp_submit_cap_{dev_tag}.png"
             d.screenshot(str(screen_cap))
             btn_y = find_solid_blue_button_y(screen_cap, y_min=1050, y_max=1250)
             if btn_y:
@@ -637,13 +698,9 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
                     or '[328,167][392,231]' in cur_xml
                 ):
                     print("🎉 META ĐÃ XÁC NHẬN NỘP KHÁNG NGHỊ THÀNH CÔNG!")
-                    btn_done = d(text="Done") or d(text="Xong")
-                    if btn_done.exists:
-                        btn_done.click()
+                    if click_first_existing(d(text="Done"), d(text="Xong")):
                         time.sleep(1.5)
-                    btn_yes = d(text="Yes") or d(text="Có") or d(text="Log out") or d(text="Đăng xuất")
-                    if btn_yes.exists:
-                        btn_yes.click()
+                    if click_first_existing(d(text="Yes"), d(text="Có"), d(text="Log out"), d(text="Đăng xuất")):
                         time.sleep(1)
                     return True
 
@@ -653,10 +710,7 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
                     and (d(text="Yes").exists or d(text="Có").exists or d(text="Log out").exists or d(text="Đăng xuất").exists)
                 ):
                     print("🎉 PHÁT HIỆN POPUP 'LOG OUT?' -> META ĐÃ TIẾP NHẬN ĐƠN KHÁNG THÀNH CÔNG!")
-                    btn_yes = d(text="Yes") or d(text="Có") or d(text="Log out") or d(text="Đăng xuất")
-                    if btn_yes.exists:
-                        btn_yes.click()
-                    else:
+                    if not click_first_existing(d(text="Yes"), d(text="Có"), d(text="Log out"), d(text="Đăng xuất")):
                         d.click(250, 550)
                     time.sleep(1.5)
                     return True

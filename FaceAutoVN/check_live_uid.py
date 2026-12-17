@@ -4,6 +4,7 @@ Công cụ kiểm tra LIVE / DIE hàng loạt cho danh sách tài khoản trong 
 Sử dụng Facebook Graph API Picture Redirect (không cần cookie/token).
 """
 import sys
+from datetime import datetime
 from pathlib import Path
 import requests
 
@@ -61,7 +62,22 @@ def main():
             icon = f"🟡 {status}"
 
         print(f"[{idx:02d}] {icon} | UID: {uid} | Email: {email} | Link: https://www.facebook.com/{uid}")
-        if parts[-1] in ("LIVE", "DIE", "UNKNOWN"):
+        is_standard_record = len(parts) >= 7 and (
+            parts[5].strip().upper().startswith("OTP:")
+            or parts[6].strip().upper() in ("LIVE", "DIE", "UNKNOWN")
+        )
+        if is_standard_record:
+            while len(parts) < 10:
+                parts.append("")
+            parts[6] = status
+            parts[8] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if status == "LIVE" and "ĐÃ KHÁNG" in parts[9].upper():
+                parts[9] = "🟢 ĐÃ VỀ (LIVE)"
+            elif status == "DIE" and (not parts[9] or "LIVE" in parts[9].upper()):
+                parts[9] = "CHƯA KHÁNG"
+            elif not parts[9]:
+                parts[9] = "N/A - LIVE" if status == "LIVE" else "CHƯA KHÁNG"
+        elif parts[-1] in ("LIVE", "DIE", "UNKNOWN"):
             parts[-1] = status
         else:
             parts.append(status)
