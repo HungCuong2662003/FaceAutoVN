@@ -12,11 +12,17 @@ import threading
 import subprocess
 from pathlib import Path
 
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+from ldplayer_paths import find_adb_path, find_ldplayer_dir
+from proxy_utils import parse_proxy_endpoint
+
 # Thêm đường dẫn ADB của LDPlayer vào PATH hệ thống
-LD_PATH = r"D:\LDPlayer\LDPlayer9"
-if LD_PATH not in os.environ.get("PATH", ""):
+LD_PATH = str(find_ldplayer_dir())
+if os.path.isdir(LD_PATH) and LD_PATH not in os.environ.get("PATH", ""):
     os.environ["PATH"] = LD_PATH + os.pathsep + os.environ.get("PATH", "")
-os.environ["ADBUTILS_ADB_PATH"] = os.path.join(LD_PATH, "adb.exe")
+os.environ["ADBUTILS_ADB_PATH"] = str(find_adb_path())
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -26,29 +32,117 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 PKG = "com.tunnelworkshop.postern"
-POSTERN_APK_PATH = Path(__file__).resolve().parents[2] / "postern.apk"
+_ROOT_DIR = Path(__file__).resolve().parents[2]
+POSTERN_APK_CANDIDATES = [
+    _ROOT_DIR / "apk" / "postern.apk",
+    _ROOT_DIR / "postern.apk",
+]
+
+
+def _find_postern_apk() -> Path | None:
+    for p in POSTERN_APK_CANDIDATES:
+        if p.exists():
+            return p
+    return None
 
 
 def ensure_postern_installed(adb_path: str, device_id: str) -> bool:
-    """Kiểm tra và cài đặt Postern APK nếu chưa có trên thiết bị."""
+    """Kiểm tra và cài đặt Postern APK nếu chưa có trên thiết bị (hỗ trợ Android 14)."""
     try:
-        res = subprocess.run([adb_path, "-s", device_id, "shell", "pm", "list", "packages", PKG],
-                             capture_output=True, text=True, timeout=8)
-        if f"package:{PKG}" in res.stdout:
+        res = subprocess.run(
+            [adb_path, "-s", device_id, "shell", "pm", "list", "packages", PKG],
+            capture_output=True, text=True, timeout=8,
+        )
+        if f"package:{PKG}" in (res.stdout or ""):
             return True
-        if not POSTERN_APK_PATH.exists():
+        apk_path = _find_postern_apk()
+        if not apk_path:
             return False
-        print(f"[POSTERN] [{device_id}] Dang cai dat Postern VPN...")
-        res_inst = subprocess.run([adb_path, "-s", device_id, "install", "-r", str(POSTERN_APK_PATH)],
-                                  capture_output=True, text=True, timeout=60)
-        if "Success" in res_inst.stdout:
-            subprocess.run([adb_path, "-s", device_id, "shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow"],
-                           capture_output=True, timeout=5)
+        print(f"[POSTERN] [{device_id}] Dang cai dat Postern VPN ({apk_path.name})...")
+        res_inst = subprocess.run(
+            [adb_path, "-s", device_id, "install", "--bypass-low-target-sdk-block", "-r", str(apk_path)],
+            capture_output=True, text=True, timeout=60,
+        )
+        out = (res_inst.stdout or "") + " " + (res_inst.stderr or "")
+        if res_inst.returncode != 0 or "Success" not in out:
+            res_inst = subprocess.run(
+                [adb_path, "-s", device_id, "install", "-r", str(apk_path)],
+                capture_output=True, text=True, timeout=60,
+            )
+            out = (res_inst.stdout or "") + " " + (res_inst.stderr or "")
+        if "Success" in out:
+            subprocess.run(
+                [adb_path, "-s", device_id, "shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow"],
+                capture_output=True, timeout=5,
+            )
             return True
         return False
     except Exception as e:
         print(f"[POSTERN] Loi ensure_postern_installed: {e}")
         return False
+
+
+def dismiss_postern_android14_dialogs(d):
+    """Đóng popup ReviewPermissions / cảnh báo SDK cũ / xác nhận VPN trên Android 14."""
+    for _ in range(3):
+        clicked = False
+        for sel in (
+            d(resourceId="com.android.permissioncontroller:id/continue_button"),
+            d(resourceId="com.android.permissioncontroller:id/permission_allow_button"),
+            d(text="TIẾP TỤC"),
+            d(text="Continue"),
+            d(text="OK"),
+            d(text="Ok"),
+            d(text="Đồng ý"),
+            d(text="Đã hiểu"),
+            d(text="Cho phép"),
+            d(text="Allow"),
+            d(resourceId="android:id/button1"),
+        ):
+            try:
+                if sel.exists:
+                    sel.click()
+                    time.sleep(0.6)
+                    clicked = True
+                    break
+            except Exception:
+                pass
+        if not clicked:
+            break
+
+
+def ensure_postern_match_all_rule(d):
+    """Đảm bảo Postern có Rule Match All đi qua Proxy/Tunnel (tránh mặc định Passthrough ở bản cài mới)."""
+    try:
+        if not _open_menu_item(d, "Rules"):
+            return
+        time.sleep(0.4)
+        xml = d.dump_hierarchy() or ""
+        if "passthrough" not in xml.lower():
+            return
+        target = d(textContains="Rule2") if d(textContains="Rule2").exists else d(textContains="Rule1")
+        if not target.exists:
+            return
+        target.click()
+        time.sleep(0.6)
+        act_sp = d(resourceId="com.tunnelworkshop.postern:id/rule_action_spinner")
+        if not act_sp.exists:
+            sps = d(className="android.widget.Spinner")
+            act_sp = sps[1] if sps.count >= 2 else None
+        if act_sp is not None and not d(text="Proxy/Tunnel").exists:
+            act_sp.click()
+            time.sleep(0.4)
+            if d(text="Proxy/Tunnel").exists:
+                d(text="Proxy/Tunnel").click()
+                time.sleep(0.4)
+        save_btn = d(resourceId="com.tunnelworkshop.postern:id/save_rule")
+        if not save_btn.exists:
+            save_btn = d(text="Save")
+        if save_btn.exists:
+            save_btn.click()
+            time.sleep(0.5)
+    except Exception:
+        pass
 
 
 def _open_menu_item(d, label: str) -> bool:
@@ -64,13 +158,10 @@ def _open_menu_item(d, label: str) -> bool:
 
 
 def _dismiss_dialogs(d):
-    for txt in ("OK", "Ok", "Đồng ý"):
-        if d(text=txt).exists:
-            d(text=txt).click()
-            time.sleep(0.6)
+    dismiss_postern_android14_dialogs(d)
 
 
-def _configure(device_id: str, host: str, port: str, adb: str, user: str = "", pwd: str = "") -> bool:
+def _configure(device_id: str, host: str, port: str, adb: str, user: str = "", pwd: str = "", scheme: str = "http") -> bool:
     import uiautomator2 as u2
 
     subprocess.run([adb, "-s", device_id, "shell", "appops", "set", PKG, "ACTIVATE_VPN", "allow"],
@@ -104,16 +195,20 @@ def _configure(device_id: str, host: str, port: str, adb: str, user: str = "", p
         d(text="Add Proxy").click()
     time.sleep(0.5)
 
-    # Chọn loại SOCKS5 (chuẩn tối ưu cho Webshare & Postern không bị ERR_CONNECTION_RESET)
+    # Chọn loại Proxy tương ứng giao thức (HTTPS/HTTP CONNECT cho HTTP proxy, SOCKS5 cho SOCKS5 proxy)
+    want_type = "SOCKS5" if scheme == "socks5" else "HTTPS/HTTP CONNECT"
     spinners = d(className="android.widget.Spinner")
-    if spinners.exists and not d(text="SOCKS5").exists:
+    if spinners.exists and not d(text=want_type).exists:
         spinners[0].click()
         time.sleep(0.3)
-        if d(text="SOCKS5").exists:
-            d(text="SOCKS5").click()
+        if d(text=want_type).exists:
+            d(text=want_type).click()
             time.sleep(0.3)
         elif d(text="HTTPS/HTTP CONNECT").exists:
             d(text="HTTPS/HTTP CONNECT").click()
+            time.sleep(0.3)
+        elif d(text="SOCKS5").exists:
+            d(text="SOCKS5").click()
             time.sleep(0.3)
 
     edits = d(className="android.widget.EditText")
@@ -134,6 +229,9 @@ def _configure(device_id: str, host: str, port: str, adb: str, user: str = "", p
     d(text="Save").click()
     time.sleep(0.5)
 
+    # Đảm bảo Rule Match All trỏ qua Proxy/Tunnel chứ không bị Passthrough trực tiếp
+    ensure_postern_match_all_rule(d)
+
     # ---- 2. Bật VPN nếu chưa bật (Chỉ mở menu 1 lần duy nhất, không tắt bật thừa thãi) ----
     d.click(30, 95)
     time.sleep(0.4)
@@ -151,24 +249,29 @@ def _configure(device_id: str, host: str, port: str, adb: str, user: str = "", p
 
 
 def _verify_ip(adb: str, device_id: str, expect_host: str) -> str:
-    try:
-        r = subprocess.run([adb, "-s", device_id, "shell", "curl", "-s", "-m", "8", "http://api.ipify.org"],
-                           capture_output=True, text=True, timeout=12)
-        return (r.stdout or "").strip()
-    except Exception:
-        return ""
+    for ip_url in ("https://ipv4.webshare.io/", "http://api.ipify.org"):
+        try:
+            r = subprocess.run([adb, "-s", device_id, "shell", "curl", "-s", "-m", "8", ip_url],
+                               capture_output=True, text=True, timeout=10)
+            val = (r.stdout or "").strip()
+            if val:
+                return val
+        except Exception:
+            pass
+    return ""
 
 
 def setup_postern_proxy(device_id: str, proxy_host_port: str, adb_path: str = None, timeout: int = 60) -> bool:
     """Điền IP:Port vào Postern, khởi động lại VPN và kiểm tra IP thật sự đi qua proxy."""
-    if not proxy_host_port or ":" not in proxy_host_port:
+    parsed = parse_proxy_endpoint(proxy_host_port)
+    if not parsed:
         return False
     adb = adb_path or "adb"
-    parts = [x.strip() for x in proxy_host_port.strip().split(":")]
-    host = parts[0]
-    port = parts[1] if len(parts) > 1 else "8080"
-    user = parts[2] if len(parts) >= 4 else ""
-    pwd = parts[3] if len(parts) >= 4 else ""
+    scheme = parsed["scheme"]
+    host = parsed["host"]
+    port = parsed["port"]
+    user = parsed["user"]
+    pwd = parsed["pwd"]
 
     # Tắt http_proxy hệ thống (tránh trỏ vào IP cũ đã chết), để Postern lo toàn bộ
     subprocess.run([adb, "-s", device_id, "shell", "settings", "put", "global", "http_proxy", ":0"],
@@ -178,7 +281,7 @@ def setup_postern_proxy(device_id: str, proxy_host_port: str, adb_path: str = No
 
     def _worker():
         try:
-            result["ok"] = _configure(device_id, host, port, adb, user=user, pwd=pwd)
+            result["ok"] = _configure(device_id, host, port, adb, user=user, pwd=pwd, scheme=scheme)
         except Exception as e:
             print(f"[POSTERN] [{device_id}] Loi cau hinh: {e}")
 
