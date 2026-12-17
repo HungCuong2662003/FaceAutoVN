@@ -845,7 +845,12 @@ def run_single_reg_and_appeal(
                 tries = last_click.get("email_next_tries", 0) + 1
                 last_click["email_next_tries"] = tries
                 if tries >= 4:
+                    stuck_cycles = last_click.get("email_stuck_cycles", 0)
+                    if stuck_cycles >= 1:
+                        print("❌ Màn Email vẫn không phản hồi sau khi nhập lại qua ADB (IP Proxy có thể bị nghẽn/chặn) -> Hủy vòng này để xoay IP mới!")
+                        return False
                     print("⚠️ Nút 'Tiếp' màn Email chưa chuyển -> Nhập lại email qua bàn phím ADB để kích hoạt...")
+                    last_click["email_stuck_cycles"] = stuck_cycles + 1
                     done_actions.discard("email_typed")
                     last_click["email_force_adb"] = True
                     last_click["email_next_tries"] = 0
