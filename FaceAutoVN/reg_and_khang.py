@@ -79,6 +79,8 @@ from reg_fb_lite import (
     select_exact_birthday_on_datepicker,
     detect_email_rejection,
     clear_and_type_email_verified,
+    click_email_next_button,
+    accept_terms_and_agree,
 )
 from batch_run_appeals import rotate_proxy_and_update_postern
 from check_live_uid import check_uid_live
@@ -401,8 +403,8 @@ def randomize_full_device_identity(device_id: str, app_pkg: str = "com.facebook.
     ]:
         subprocess.run([str(ADB_BIN), "-s", device_id, "shell", f"su 0 setprop {prop} {val}"], capture_output=True, timeout=2)
 
-    # 3. Xoá sạch Google Play Services, GSF ID và AccountManager
-    subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "pm", "clear", "com.google.android.gms"], capture_output=True, timeout=4)
+    # 3. Ngắt GMS nhẹ nhàng (không pm clear GMS để tránh tải lại 50MB Chimera qua Proxy), chỉ xóa GSF ID và AccountManager
+    subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "am", "force-stop", "com.google.android.gms"], capture_output=True, timeout=4)
     subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "pm", "clear", "com.google.android.gsf"], capture_output=True, timeout=4)
     subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "rm", "-f", "/data/system/users/0/accounts.db*"], capture_output=True, timeout=3)
 
@@ -414,12 +416,16 @@ def randomize_full_device_identity(device_id: str, app_pkg: str = "com.facebook.
     subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "rm", "-rf", "/sdcard/.facebook*", "/sdcard/Android/data/com.facebook.*", "/sdcard/Android/media/com.facebook.*", "/data/local/tmp/*"], capture_output=True, timeout=3)
 
     for perm in [
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
         "android.permission.READ_EXTERNAL_STORAGE",
         "android.permission.WRITE_EXTERNAL_STORAGE",
         "android.permission.CAMERA",
         "android.permission.READ_CONTACTS"
     ]:
         subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "pm", "grant", app_pkg, perm], capture_output=True, timeout=3)
+    subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "appops", "set", app_pkg, "READ_MEDIA_IMAGES", "allow"], capture_output=True, timeout=3)
 
 
 def run_single_reg_and_appeal(
@@ -828,14 +834,25 @@ def run_single_reg_and_appeal(
             if "email_typed" not in done_actions:
                 clean_em = extract_clean_email(email_addr) or str(email_addr).strip()
                 email_addr = clean_em
+                use_adb = bool(last_click.pop("email_force_adb", False))
                 print(f"👉 Điền email: {clean_em}...")
-                clear_and_type_email_verified(d, device_id, clean_em)
+                clear_and_type_email_verified(d, device_id, clean_em, force_adb=use_adb)
                 done_actions.add("email_typed")
                 last_click["email_next"] = 0
+                last_click["email_next_tries"] = 0
                 time.sleep(0.15)
             if now - last_click.get("email_next", 0) > 1.2:
-                safe_click(d(description="Tiếp")) or safe_click(d(text="Tiếp"))
-                last_click["email_next"] = now
+                tries = last_click.get("email_next_tries", 0) + 1
+                last_click["email_next_tries"] = tries
+                if tries >= 4:
+                    print("⚠️ Nút 'Tiếp' màn Email chưa chuyển -> Nhập lại email qua bàn phím ADB để kích hoạt...")
+                    done_actions.discard("email_typed")
+                    last_click["email_force_adb"] = True
+                    last_click["email_next_tries"] = 0
+                else:
+                    print(f"👉 Bấm 'Tiếp' để gửi email (lần {tries})...")
+                    click_email_next_button(d, device_id, attempt=tries)
+                    last_click["email_next"] = now
             time.sleep(0.3)
             continue
 
@@ -930,13 +947,18 @@ def run_single_reg_and_appeal(
             time.sleep(0.3)
             continue
 
-        # Màn hình Lưu thông tin / Điều khoản "Tôi đồng ý"
-        if d(description="Tôi đồng ý").exists or d(text="Tôi đồng ý").exists or d(description="I agree").exists:
+        # Màn hình Lưu thông tin / Điều khoản "Tôi đồng ý" (bao gồm điều khoản khu vực KR/EU có nút Đồng ý với tất cả)
+        if (
+            d(description="Tôi đồng ý").exists
+            or d(text="Tôi đồng ý").exists
+            or d(description="I agree").exists
+            or d(text="I agree").exists
+        ):
             last_active_time = now
             splash_restarted = False
             if now - last_click.get("agree", 0) > 1.5:
                 print("👉 Bấm 'Tôi đồng ý' điều khoản Meta...")
-                safe_click(d(description="Tôi đồng ý")) or safe_click(d(text="Tôi đồng ý")) or safe_click(d(description="I agree"))
+                accept_terms_and_agree(d, xml_l)
                 last_click["agree"] = now
             time.sleep(0.35)
             continue

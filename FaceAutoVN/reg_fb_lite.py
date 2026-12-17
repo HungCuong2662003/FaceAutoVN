@@ -660,7 +660,7 @@ def detect_email_rejection(d, xml_l: str = "") -> tuple[bool, bool]:
     return (has_invalid or is_used), is_used
 
 
-def clear_and_type_email_verified(d, device_id: str, email_addr: str) -> str:
+def clear_and_type_email_verified(d, device_id: str, email_addr: str, force_adb: bool = False) -> str:
     """Xóa sạch ô Email, nhập địa chỉ email đã chuẩn hóa và đối chiếu lại nội dung EditText để tránh dính chữ cũ."""
     clean_em = extract_clean_email(email_addr) or str(email_addr or "").strip()
     ed = d(className="android.widget.EditText")
@@ -672,7 +672,10 @@ def clear_and_type_email_verified(d, device_id: str, email_addr: str) -> str:
             time.sleep(0.06)
             ed.set_text("")
             time.sleep(0.06)
-            ed.set_text(clean_em)
+            if force_adb:
+                fast_input_text(device_id, clean_em)
+            else:
+                ed.set_text(clean_em)
             time.sleep(0.1)
             cur_val = (ed.get_text() or "").strip()
             if cur_val and cur_val != clean_em:
@@ -680,16 +683,136 @@ def clear_and_type_email_verified(d, device_id: str, email_addr: str) -> str:
                 subprocess.run([ADB_BIN, "-s", device_id, "shell", "input", "keyevent", "123"], capture_output=True, timeout=2)
                 for _ in range(min(80, len(cur_val) + 5)):
                     subprocess.run([ADB_BIN, "-s", device_id, "shell", "input", "keyevent", "67"], capture_output=True, timeout=2)
-                ed.set_text(clean_em)
+                if force_adb:
+                    fast_input_text(device_id, clean_em)
+                else:
+                    ed.set_text(clean_em)
                 time.sleep(0.08)
+            elif not force_adb:
+                # Đưa con trỏ về cuối trường Email để chốt nhập trước khi ẩn bàn phím
+                try:
+                    subprocess.run([ADB_BIN, "-s", device_id, "shell", "input", "keyevent", "123"], capture_output=True, timeout=2)
+                except Exception:
+                    pass
         except Exception:
             safe_click(ed)
             fast_input_text(device_id, clean_em)
     elif d(descriptionContains="Email").exists:
         safe_click(d(descriptionContains="Email"))
         fast_input_text(device_id, clean_em)
+
+    if _is_soft_keyboard_visible(device_id):
+        try:
+            d.press("back")
+            time.sleep(0.2)
+        except Exception:
+            pass
     return clean_em
 
+
+def click_email_next_button(d, device_id: str, attempt: int = 1) -> bool:
+    """Đóng bàn phím (nếu mở) và bấm nút 'Tiếp'/'Next' chuẩn Button hoặc fallback tọa độ ADB."""
+    if _is_soft_keyboard_visible(device_id):
+        try:
+            d.press("back")
+            time.sleep(0.2)
+        except Exception:
+            pass
+
+    if attempt >= 2:
+        cx, cy = 360, 694
+        try:
+            import xml.etree.ElementTree as ET
+            root = ET.fromstring(d.dump_hierarchy() or "")
+            for elem in root.iter():
+                cls = elem.attrib.get("class", "")
+                desc = (elem.attrib.get("content-desc") or "").strip()
+                txt = (elem.attrib.get("text") or "").strip()
+                if cls == "android.widget.Button" and (desc in ("Tiếp", "Next") or txt in ("Tiếp", "Next")):
+                    m_b = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", elem.attrib.get("bounds", ""))
+                    if m_b:
+                        x1, y1, x2, y2 = map(int, m_b.groups())
+                        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                        break
+        except Exception:
+            pass
+        try:
+            d.click(cx, cy)
+        except Exception:
+            pass
+        try:
+            subprocess.run([ADB_BIN, "-s", device_id, "shell", f"input tap {cx} {cy}"], capture_output=True, timeout=2)
+        except Exception:
+            pass
+        return True
+
+    return bool(
+        safe_click(d(className="android.widget.Button", description="Tiếp"))
+        or safe_click(d(description="Tiếp"))
+        or safe_click(d(text="Tiếp"))
+        or safe_click(d(className="android.widget.Button", description="Next"))
+        or safe_click(d(description="Next"))
+        or safe_click(d(text="Next"))
+    )
+
+
+
+def accept_terms_and_agree(d, xml_l: str = "") -> bool:
+    """Bấm 'Đồng ý với tất cả' (màn điều khoản khu vực KR/EU) nếu có, rồi bấm 'Tôi đồng ý' / 'I agree'."""
+    low = (xml_l or "").lower()
+    if not low:
+        try:
+            low = (d.dump_hierarchy() or "").lower()
+        except Exception:
+            low = ""
+
+    has_regional_consent = (
+        any(k in low for k in ("đồng ý với tất cả", "agree to all", "bắt buộc", "required"))
+        or d(textContains="Đồng ý với tất cả").exists
+        or d(textContains="Agree to all").exists
+    )
+    if has_regional_consent:
+        clicked_all = False
+        for sel in (
+            d(className="android.widget.Button", description="Đồng ý với tất cả"),
+            d(description="Đồng ý với tất cả"),
+            d(text="Đồng ý với tất cả"),
+            d(textContains="Đồng ý với tất cả"),
+            d(descriptionContains="Đồng ý với tất cả"),
+            d(className="android.widget.Button", description="Agree to all"),
+            d(description="Agree to all"),
+            d(text="Agree to all"),
+            d(textContains="Agree to all"),
+            d(descriptionContains="Agree to all"),
+        ):
+            if safe_click(sel):
+                print("👉 Bấm 'Đồng ý với tất cả' điều khoản khu vực (KR/EU)...")
+                clicked_all = True
+                time.sleep(0.5)
+                break
+        if not clicked_all:
+            toggled = False
+            for cls_name in ("android.widget.Switch", "android.widget.CheckBox"):
+                try:
+                    widgets = d(className=cls_name, checked=False)
+                    if widgets.exists:
+                        for idx in range(widgets.count):
+                            safe_click(widgets[idx])
+                            toggled = True
+                            time.sleep(0.2)
+                except Exception:
+                    pass
+            if toggled:
+                time.sleep(0.4)
+
+    return (
+        safe_click(d(className="android.widget.Button", description="Tôi đồng ý"))
+        or safe_click(d(description="Tôi đồng ý"))
+        or safe_click(d(text="Tôi đồng ý"))
+        or safe_click(d(className="android.widget.Button", description="I agree"))
+        or safe_click(d(description="I agree"))
+        or safe_click(d(text="I agree"))
+    )
 
 
 def randomize_full_device_identity(device_id: str, app_pkg: str = "com.facebook.lite"):
@@ -768,8 +891,8 @@ def randomize_full_device_identity(device_id: str, app_pkg: str = "com.facebook.
     ]:
         subprocess.run([str(ADB_BIN), "-s", device_id, "shell", f"su 0 setprop {prop} {val}"], capture_output=True, timeout=2)
 
-    # 3. Xoá sạch Google Play Services, GSF ID và AccountManager
-    subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "pm", "clear", "com.google.android.gms"], capture_output=True, timeout=4)
+    # 3. Ngắt GMS nhẹ nhàng (không pm clear GMS để tránh tải lại 50MB Chimera qua Proxy), chỉ xóa GSF ID và AccountManager
+    subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "am", "force-stop", "com.google.android.gms"], capture_output=True, timeout=4)
     subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "pm", "clear", "com.google.android.gsf"], capture_output=True, timeout=4)
     subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "rm", "-f", "/data/system/users/0/accounts.db*"], capture_output=True, timeout=3)
 
@@ -781,12 +904,16 @@ def randomize_full_device_identity(device_id: str, app_pkg: str = "com.facebook.
     subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "rm", "-rf", "/sdcard/.facebook*", "/sdcard/Android/data/com.facebook.*", "/sdcard/Android/media/com.facebook.*", "/data/local/tmp/*"], capture_output=True, timeout=3)
 
     for perm in [
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
         "android.permission.READ_EXTERNAL_STORAGE",
         "android.permission.WRITE_EXTERNAL_STORAGE",
         "android.permission.CAMERA",
         "android.permission.READ_CONTACTS"
     ]:
         subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "pm", "grant", app_pkg, perm], capture_output=True, timeout=3)
+    subprocess.run([str(ADB_BIN), "-s", device_id, "shell", "appops", "set", app_pkg, "READ_MEDIA_IMAGES", "allow"], capture_output=True, timeout=3)
 
 
 def handle_fb_lite_registration(device_id: str):
@@ -1019,13 +1146,16 @@ def handle_fb_lite_registration(device_id: str):
             time.sleep(1)
             continue
 
-        # 5.5 Màn hình "Tôi đồng ý" điều khoản
-        if d(description="Tôi đồng ý").exists or d(description="I agree").exists or d(text="Tôi đồng ý").exists:
+        # 5.5 Màn hình "Tôi đồng ý" điều khoản (bao gồm điều khoản khu vực KR/EU có nút Đồng ý với tất cả)
+        if (
+            d(description="Tôi đồng ý").exists
+            or d(description="I agree").exists
+            or d(text="Tôi đồng ý").exists
+            or d(text="I agree").exists
+        ):
             if now - last_click.get("agree", 0) > 1.8:
                 print("👉 Bấm 'Tôi đồng ý' điều khoản...")
-                safe_click(d(description="Tôi đồng ý")) or \
-                    safe_click(d(description="I agree")) or \
-                    safe_click(d(text="Tôi đồng ý"))
+                accept_terms_and_agree(d, xml_l)
                 last_click["agree"] = now
             time.sleep(0.35)
             continue
@@ -1183,14 +1313,26 @@ def handle_fb_lite_registration(device_id: str):
 
             if "email_typed" not in done_actions:
                 email_addr = extract_clean_email(email_addr) or email_addr.strip()
+                use_adb = bool(last_click.pop("email_force_adb", False))
                 print(f"👉 Điền email: {email_addr}...")
-                clear_and_type_email_verified(d, device_id, email_addr)
+                clear_and_type_email_verified(d, device_id, email_addr, force_adb=use_adb)
                 done_actions.add("email_typed")
                 last_click["email_next"] = 0
+                last_click["email_next_tries"] = 0
                 time.sleep(0.15)
             if now - last_click.get("email_next", 0) > 1.2:
-                safe_click(d(description="Tiếp")) or safe_click(d(text="Tiếp"))
-                last_click["email_next"] = now
+                tries = last_click.get("email_next_tries", 0) + 1
+                last_click["email_next_tries"] = tries
+                if tries >= 4:
+                    print("⚠️ Nút 'Tiếp' màn Email chưa chuyển -> Nhập lại email qua bàn phím ADB để kích hoạt...")
+                    done_actions.discard("email_typed")
+                    last_click["email_force_adb"] = True
+                    last_click["email_next_tries"] = 0
+                else:
+                    if tries == 1 or tries >= 2:
+                        print(f"👉 Bấm 'Tiếp' để gửi email (lần {tries})...")
+                    click_email_next_button(d, device_id, attempt=tries)
+                    last_click["email_next"] = now
             time.sleep(0.35)
             continue
 
