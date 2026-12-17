@@ -500,7 +500,7 @@ def check_uid_live(uid: str) -> str:
 
 def read_email(mail_id):
     """Đọc hộp thư của 1 mail_id; trả JSON."""
-    headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + tokenEmail}
+    headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + (_tempmail_token() or tokenEmail)}
     res = requests.get(f"https://tempmail.id.vn/api/email/{mail_id}", headers=headers, timeout=15)
     res.raise_for_status()
     return res.json()
@@ -508,7 +508,7 @@ def read_email(mail_id):
 
 def read_message_detail(msg_id):
     """Đọc nội dung chi tiết (body HTML) của 1 thư trên tempmail.id.vn để lấy UID Facebook."""
-    headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + tokenEmail}
+    headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + (_tempmail_token() or tokenEmail)}
     res = requests.get(f"https://tempmail.id.vn/api/message/{msg_id}", headers=headers, timeout=15)
     if res.status_code == 200:
         return (res.json().get("data") or {}).get("body") or ""
@@ -563,7 +563,7 @@ def read_email_by_id(tempEmailDict):
             time.sleep(5.0)
         raise TimeoutError("Không nhận được mã xác nhận Facebook trên mail.tm sau 5 phút.")
 
-    print(f"⏳ Đang chờ email xác nhận Facebook gửi về {tempEmailDict['email']} (tempmail.id.vn)...")
+    print(f"⏳ Đang chờ email xác nhận Facebook gửi về {tempEmailDict.get('email') or tempEmailDict.get('id', '')} (tempmail.id.vn)...")
     deadline = time.monotonic() + 90
     rate_limit_wait = 10
     while time.monotonic() < deadline:
@@ -593,14 +593,15 @@ def read_email_by_id(tempEmailDict):
                 match = re.search(r"(?:FB-|\b)(\d{4,8})\b", subj)
                 if match:
                     otp = match.group(1)
-                    try:
-                        body_html = read_message_detail(item.get("id"))
-                        uid = extract_uid_from_text(body_html)
-                        if uid:
-                            tempEmailDict["uid"] = uid
-                            print(f"🆔 Tìm thấy UID Facebook trong email: {uid}")
-                    except Exception as exc:
-                        dbg(f"⚠️ Không lấy được UID chi tiết: {exc}", level=2)
+                    if item.get("id") is not None:
+                        try:
+                            body_html = read_message_detail(item.get("id"))
+                            uid = extract_uid_from_text(body_html)
+                            if uid:
+                                tempEmailDict["uid"] = uid
+                                print(f"🆔 Tìm thấy UID Facebook trong email: {uid}")
+                        except Exception as exc:
+                            dbg(f"⚠️ Không lấy được UID chi tiết: {exc}", level=2)
                     print(f"✅ Lấy được mã OTP (tempmail.id.vn): {otp}")
                     return otp
         time.sleep(5.0)
@@ -895,22 +896,25 @@ def handle_actions():
                 try:
                     import uiautomator2 as u2
                     d_dev = u2.connect(phone.device_id)
-                    btn_create = (
-                        d_dev(descriptionContains="Create new account") or
-                        d_dev(textContains="Create new account") or
-                        d_dev(descriptionContains="Tạo tài khoản mới") or
-                        d_dev(textContains="Tạo tài khoản mới") or
-                        d_dev(textContains="Tạo tài khoản") or
-                        d_dev(textContains="Bắt đầu") or
-                        d_dev(descriptionContains="Bắt đầu")
-                    )
-                    if btn_create.exists:
-                        print(f"👉 [Katana Startup] Phát hiện nút '{btn_create.info.get('text') or btn_create.info.get('contentDescription')}' -> Bấm để bắt đầu đăng ký...")
-                        btn_create.click()
-                        time.sleep(2.5)
-                        request_detect()
-                        handled = True
-                        thoat = 0
+                    for sel in (
+                        d_dev(descriptionContains="Create new account"),
+                        d_dev(textContains="Create new account"),
+                        d_dev(descriptionContains="Tạo tài khoản mới"),
+                        d_dev(textContains="Tạo tài khoản mới"),
+                        d_dev(textContains="Tạo tài khoản"),
+                        d_dev(textContains="Bắt đầu"),
+                        d_dev(descriptionContains="Bắt đầu"),
+                    ):
+                        if sel.exists:
+                            label = sel.info.get("text") or sel.info.get("contentDescription")
+                            print(f"👉 [Katana Startup] Phát hiện nút '{label}' -> Bấm để bắt đầu đăng ký...")
+                            sel.click()
+                            time.sleep(2.5)
+                            request_detect()
+                            handled = True
+                            thoat = 0
+                            break
+                    if handled:
                         continue
                 except Exception:
                     pass
@@ -1282,11 +1286,12 @@ def handle_actions():
                 # 1. Tự động xử lý nút popup 'Lưu thông tin đăng nhập'
                 if d_chk:
                     try:
-                        btn_luu = d_chk(textContains="Lưu") or d_chk(textContains="Save")
-                        if btn_luu.exists:
-                            btn_luu.click()
-                            print("✅ Đã bấm Lưu thông tin đăng nhập")
-                            time.sleep(2)
+                        for btn_luu in (d_chk(textContains="Lưu"), d_chk(textContains="Save")):
+                            if btn_luu.exists:
+                                btn_luu.click()
+                                print("✅ Đã bấm Lưu thông tin đăng nhập")
+                                time.sleep(2)
+                                break
                     except Exception:
                         pass
 
@@ -1306,8 +1311,8 @@ def handle_actions():
                         xml_c = d_chk.dump_hierarchy().lower()
                         norm_c = xml_c.replace("’", "'").replace("`", "'")
 
-                        if any(k in norm_c for k in [
-                            "confirm you're human", "confirm", "human",
+                        if ("confirm" in norm_c and "human" in norm_c) or any(k in norm_c for k in [
+                            "confirm you're human",
                             "xác nhận bạn là người thật", "30 seconds",
                             "chúng tôi đã đình chỉ", "tài khoản của bạn đã bị đình chỉ",
                             "we suspended your account",

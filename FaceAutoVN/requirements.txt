@@ -5,3 +5,4 @@ Pillow
 ultralytics
 PySide6
 uiautomator2
+openpyxl

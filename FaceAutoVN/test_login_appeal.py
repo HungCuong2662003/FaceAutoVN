@@ -13,9 +13,12 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-ADB_PATH = PROJECT_ROOT / "scrcpy-win64-v3.3.1" / "adb.exe"
-if not ADB_PATH.exists():
-    ADB_PATH = Path(r"D:\LDPlayer\LDPlayer9\adb.exe")
+SRC_DIR = PROJECT_ROOT / "src" / "faceautovn"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+from ldplayer_paths import find_adb_path
+
+ADB_PATH = find_adb_path(PROJECT_ROOT)
 
 def login_account(email: str, password: str, device_id: str = "127.0.0.1:5555"):
     print(f"\n🔐 Đăng nhập tài khoản: {email}")

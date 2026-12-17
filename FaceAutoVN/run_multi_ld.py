@@ -24,9 +24,15 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 ROOT = Path(__file__).resolve().parent
-ADB = r"D:\LDPlayer\LDPlayer9\adb.exe"
-LDCONSOLE = r"D:\LDPlayer\LDPlayer9\ldconsole.exe"
-CONFIG_DIR = Path(r"D:\LDPlayer\LDPlayer9\vms\config")
+SRC_DIR = ROOT / "src" / "faceautovn"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+from ldplayer_paths import find_adb_path, find_ldplayer_dir
+
+LD_DIR = find_ldplayer_dir()
+ADB = str(find_adb_path(ROOT))
+LDCONSOLE = str(LD_DIR / "ldconsole.exe")
+CONFIG_DIR = LD_DIR / "vms" / "config"
 
 
 def sync_all_tab_configs():
@@ -43,8 +49,8 @@ def sync_all_tab_configs():
             if d.get("advancedSettings.memorySize") != 2048:
                 d["advancedSettings.memorySize"] = 2048
                 changed = True
-            if d.get("basicSettings.fps") != 30:
-                d["basicSettings.fps"] = 30
+            if d.get("basicSettings.fps", 30) > 30 or d.get("basicSettings.fps", 0) < 15:
+                d["basicSettings.fps"] = 20
                 changed = True
             if d.get("basicSettings.astc") is not False:
                 d["basicSettings.astc"] = False
@@ -269,7 +275,7 @@ def main():
             if Path(LDCONSOLE).exists():
                 subprocess.Popen([LDCONSOLE, "launch", "--index", str(inst["index"])])
             else:
-                dnplayer = Path(r"D:\LDPlayer\LDPlayer9\dnplayer.exe")
+                dnplayer = LD_DIR / "dnplayer.exe"
                 if dnplayer.exists():
                     subprocess.Popen([str(dnplayer), f"index={inst['index']}"])
             time.sleep(3)
@@ -334,7 +340,7 @@ def main():
     print(f"\n🚀 Đang mở {len(ready_devices)} luồng Auto Reg Facebook...")
     env_base = os.environ.copy()
     env_base.update({
-        "PATH": r"D:\LDPlayer\LDPlayer9" + os.pathsep + env_base.get("PATH", ""),
+        "PATH": str(LD_DIR) + os.pathsep + env_base.get("PATH", ""),
         "PYTHONIOENCODING": "utf-8",
         "AUTO_PROFILE": "1",
         "APP_START_SCRCPY": "0",

@@ -12,5 +12,7 @@ for n in nodes:
         res.append(n)
 
 from pathlib import Path
-Path('D:/ZaloCRM-main/FaceAutoVN/login_nodes.txt').write_text('\n'.join(res), encoding='utf-8')
-print('Saved', len(res), 'nodes')
+out_path = Path(__file__).resolve().parent / 'outputs' / 'login_nodes.txt'
+out_path.parent.mkdir(parents=True, exist_ok=True)
+out_path.write_text('\n'.join(res), encoding='utf-8')
+print('Saved', len(res), 'nodes to', out_path)

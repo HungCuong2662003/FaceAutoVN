@@ -1,13 +1,20 @@
 import os
+import sys
 import time, subprocess, shutil
 from pathlib import Path
 from datetime import datetime
+
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+from ldplayer_paths import find_ldplayer_dir
 
 class ADBController:
     def __init__(self, id_device=None, debug=False, proxy_idx=None):
         self.proxy_idx = proxy_idx
         self.debug = debug
-        ld_dir = Path(r"D:\LDPlayer\LDPlayer9")
+        self.ld_dir = find_ldplayer_dir()
+        ld_dir = self.ld_dir
         bundled_dir = Path(__file__).resolve().parents[2] / "scrcpy-win64-v3.3.1"
         if ld_dir.exists() and (ld_dir / "adb.exe").exists():
             os.environ["PATH"] = str(ld_dir) + os.pathsep + os.environ.get("PATH", "")
@@ -47,7 +54,7 @@ class ADBController:
         if devices:
             return devices
         print("⏳ Đang chờ kết nối với LDPlayer 9 (hoặc điện thoại Android)...")
-        ldconsole = Path(r"D:\LDPlayer\LDPlayer9\ldconsole.exe")
+        ldconsole = self.ld_dir / "ldconsole.exe"
         if ldconsole.exists():
             try:
                 print("🚀 Chưa thấy máy ảo bật → Đang tự động gửi lệnh mở LDPlayer...")
@@ -104,7 +111,7 @@ class ADBController:
                     port = int(self.device_id.split(":")[1])
                     ld_index = max(0, (port - 5555) // 2)
             if ld_index >= 0:
-                ldconsole = Path(r"D:\LDPlayer\LDPlayer9\ldconsole.exe")
+                ldconsole = self.ld_dir / "ldconsole.exe"
                 if ldconsole.exists():
                     subprocess.run(
                         [
@@ -157,7 +164,8 @@ class ADBController:
                     chosen_entry = entries[p_idx % len(entries)]
                     resolved_proxy = self._resolve_proxy_entry(chosen_entry)
                     if resolved_proxy:
-                        print(f"🌐 [{self.device_id}] Đã gắn Proxy xoay mới (#{ (p_idx % len(entries)) + 1}): {resolved_proxy}")
+                        from proxy_utils import redact_proxy_for_log
+                        print(f"🌐 [{self.device_id}] Đã gắn Proxy xoay mới (#{ (p_idx % len(entries)) + 1}): {redact_proxy_for_log(resolved_proxy)}")
                         try:
                             from postern_vpn import ensure_postern_installed, setup_postern_proxy
                             if ensure_postern_installed(self.adb, self.device_id):
@@ -168,69 +176,9 @@ class ADBController:
             self._print(f"Lưu ý khi đọc proxies.txt: {exc}")
 
     def _resolve_proxy_entry(self, entry: str) -> str:
-        """Nhận vào IP:PORT hoặc API Key (kiot:KEY, ww:KEY, tm:KEY, shoplike:KEY) và trả về IP:PORT mới nhất."""
-        import requests
-        entry = entry.strip()
-        # Nếu đã là dạng IP:PORT trực tiếp
-        if ":" in entry and not entry.lower().startswith(("kiot:", "ww:", "tm:", "shoplike:", "http")):
-            parts = entry.split(":")
-            if len(parts) >= 2 and parts[1].isdigit():
-                return entry
-
-        # Nhận diện nhà cung cấp qua tiền tố hoặc hình dáng Key
-        lower = entry.lower()
-        provider = ""
-        key = entry
-        if lower.startswith("kiot:"):
-            provider, key = "kiot", entry.split(":", 1)[1].strip()
-        elif lower.startswith("ww:"):
-            provider, key = "ww", entry.split(":", 1)[1].strip()
-        elif lower.startswith("tm:"):
-            provider, key = "tm", entry.split(":", 1)[1].strip()
-        elif lower.startswith("shoplike:"):
-            provider, key = "shoplike", entry.split(":", 1)[1].strip()
-        elif entry.startswith("UK-"):
-            provider = "ww"
-        elif entry.startswith("K") and len(entry) >= 24:
-            provider = "kiot"
-        else:
-            provider = "kiot"
-
-        try:
-            if provider == "kiot":
-                r = requests.get(f"https://api.kiotproxy.com/api/v1/proxies/new?key={key}", timeout=10).json()
-                http_px = (r.get("data") or {}).get("http")
-                if not http_px:
-                    r2 = requests.get(f"https://api.kiotproxy.com/api/v1/proxies/current?key={key}", timeout=10).json()
-                    http_px = (r2.get("data") or {}).get("http")
-                return http_px or ""
-
-            if provider == "ww":
-                r = requests.get(f"https://wwproxy.com/api/client/proxy/available?key={key}&provinceId=-1", timeout=10).json()
-                http_px = (r.get("data") or {}).get("proxy")
-                if not http_px:
-                    r2 = requests.get(f"https://wwproxy.com/api/client/proxy/current?key={key}", timeout=10).json()
-                    http_px = (r2.get("data") or {}).get("proxy")
-                return http_px or ""
-
-            if provider == "tm":
-                r = requests.post("https://tmproxy.com/api/proxy/get-new-proxy", json={"api_key": key}, timeout=10).json()
-                http_px = (r.get("data") or {}).get("https")
-                if not http_px:
-                    r2 = requests.post("https://tmproxy.com/api/proxy/get-current-proxy", json={"api_key": key}, timeout=10).json()
-                    http_px = (r2.get("data") or {}).get("https")
-                return http_px or ""
-
-            if provider == "shoplike":
-                r = requests.get(f"http://proxy.shoplike.vn/Api/getNewProxy?access_token={key}", timeout=10).json()
-                http_px = (r.get("data") or {}).get("proxy")
-                if not http_px:
-                    r2 = requests.get(f"http://proxy.shoplike.vn/Api/getCurrentProxy?access_token={key}", timeout=10).json()
-                    http_px = (r2.get("data") or {}).get("proxy")
-                return http_px or ""
-        except Exception as exc:
-            print(f"⚠️ Lỗi gọi API Proxy ({provider}): {exc}")
-        return ""
+        """Nhận vào IP:PORT, URL http/socks5 hoặc API Key (kiot:, kiot-socks5:, ww:, tm:, tm-socks5:, shoplike:) và trả về endpoint."""
+        from proxy_utils import resolve_proxy_entry
+        return resolve_proxy_entry(entry, timeout=10)
 
     def reset_facebook_app(self):
         """Xoá sạch sâu dữ liệu Facebook (Katana & Lite) + Google Play Services (GSF ID) + AccountManager để chống dính dấu vân tay."""

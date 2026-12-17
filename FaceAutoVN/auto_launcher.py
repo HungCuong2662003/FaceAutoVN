@@ -26,9 +26,14 @@ if hasattr(sys.stdout, "reconfigure"):
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 ROOT_DIR = PROJECT_ROOT.parent
-LD_PATH = Path(r"D:\LDPlayer\LDPlayer9")
+SRC_DIR = PROJECT_ROOT / "src" / "faceautovn"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+from ldplayer_paths import find_adb_path, find_ldplayer_dir
+
+LD_PATH = find_ldplayer_dir()
 CONFIG_DIR = LD_PATH / "vms" / "config"
-ADB_BIN = str(LD_PATH / "adb.exe") if (LD_PATH / "adb.exe").exists() else str(PROJECT_ROOT / "scrcpy-win64-v3.3.1" / "adb.exe")
+ADB_BIN = str(find_adb_path(PROJECT_ROOT))
 DNPLAYER_BIN = str(LD_PATH / "dnplayer.exe")
 LDCONSOLE_BIN = str(LD_PATH / "ldconsole.exe")
 
@@ -68,14 +73,20 @@ def auto_fix_all_configs():
 
 
 def is_tab_online(idx: int, port: int) -> bool:
-    """Kiểm tra máy ảo có thực sự online trong ADB không (tránh zombie port)."""
+    """Kiểm tra máy ảo có thực sự online trong ADB không (hỗ trợ tự adb connect nếu cổng TCP đang mở)."""
+    targets = {f"127.0.0.1:{port}", f"emulator-{5554 + idx * 2}"}
     try:
-        r = subprocess.run([ADB_BIN, "devices"], capture_output=True, text=True, timeout=2)
+        r = subprocess.run([ADB_BIN, "devices"], capture_output=True, text=True, timeout=6)
         for line in (r.stdout or "").splitlines()[1:]:
             parts = line.strip().split()
-            if len(parts) >= 2 and parts[1] == "device":
-                dev = parts[0]
-                if dev == f"127.0.0.1:{port}" or dev == f"emulator-{5554 + idx * 2}":
+            if len(parts) >= 2 and parts[1] == "device" and parts[0] in targets:
+                return True
+        if is_port_listening(port):
+            subprocess.run([ADB_BIN, "connect", f"127.0.0.1:{port}"], capture_output=True, timeout=4)
+            r2 = subprocess.run([ADB_BIN, "devices"], capture_output=True, text=True, timeout=6)
+            for line in (r2.stdout or "").splitlines()[1:]:
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[1] == "device" and parts[0] in targets:
                     return True
     except Exception:
         pass
