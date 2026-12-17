@@ -58,17 +58,30 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(SRC_DIR))
 
 # Đường dẫn ADB
-LD_PATH = r"D:\LDPlayer\LDPlayer9"
-ADB_BIN = os.path.join(LD_PATH, "adb.exe")
-if not os.path.exists(ADB_BIN):
-    ADB_BIN = str(PROJECT_ROOT / "scrcpy-win64-v3.3.1" / "adb.exe")
+from ldplayer_paths import find_adb_path, find_ldplayer_dir
+
+LD_PATH = str(find_ldplayer_dir())
+ADB_BIN = str(find_adb_path(PROJECT_ROOT))
 os.environ["ADBUTILS_ADB_PATH"] = ADB_BIN
 
 import uiautomator2 as u2
 from user_profile import prompt_profile
-from hotmail_otp import HotmailOTPReader
-from reg_fb_lite import safe_click, strip_accents, generate_random_password, pop_hotmail_account, fast_input_text
+from hotmail_otp import HotmailOTPReader, extract_clean_email, parse_hotmail_line
+from reg_fb_lite import (
+    safe_click,
+    strip_accents,
+    generate_random_password,
+    pop_hotmail_account,
+    fast_input_text,
+    ensure_fb_lite_installed as _shared_ensure_fb_lite_installed,
+    is_otp_confirmation_screen,
+    enter_and_submit_otp_code,
+    select_exact_birthday_on_datepicker,
+    detect_email_rejection,
+    clear_and_type_email_verified,
+)
 from batch_run_appeals import rotate_proxy_and_update_postern
+from check_live_uid import check_uid_live
 from khang_282 import auto_khang_282, handle_save_login_and_popups
 
 ACC_FILE = PROJECT_ROOT / "registered_accounts.txt"
@@ -146,7 +159,7 @@ def ensure_device_ready(device_id: str, max_wait_sec: int = 90) -> tuple[bool, s
                 m_port = re.search(r":(\d+)", device_id)
                 if m_port:
                     p_idx = max(0, (int(m_port.group(1)) - 5555) // 2)
-                    ldc = Path(r"D:\LDPlayer\LDPlayer9\ldconsole.exe")
+                    ldc = Path(LD_PATH) / "ldconsole.exe"
                     if ldc.exists():
                         subprocess.run([str(ldc), "launch", "--index", str(p_idx)], capture_output=True, timeout=3)
             except Exception:
@@ -163,6 +176,11 @@ def ensure_device_ready(device_id: str, max_wait_sec: int = 90) -> tuple[bool, s
     print(f"\n❌ Hết thời gian chờ {max_wait_sec}s! Máy ảo [{device_id}] chưa được mở hoặc chưa khởi động xong.")
     print("👉 Vui lòng mở máy ảo LDPlayer trước, đợi hiện màn hình chính rồi chạy lại tool!")
     return False, device_id
+
+
+def ensure_fb_lite_installed(device_id: str) -> bool:
+    """Đảm bảo com.facebook.lite đã được cài đặt đúng ABI (ưu tiên x86 trên máy ảo LDPlayer)."""
+    return _shared_ensure_fb_lite_installed(device_id)
 
 
 def get_fb_lite_uid(device_id: str, retries: int = 4, delay: float = 0.8) -> str:
@@ -255,9 +273,15 @@ def wait_for_otp_and_uid(email_info: dict, timeout: int = 120) -> tuple[str, str
     if source == "hotmail":
         print(f"📬 Đang đọc mã OTP từ Hotmail OAuth2 ({email_addr})...")
         mail_line = email_info.get("raw_line", "")
-        parts = [p.strip() for p in mail_line.split("|")]
-        refresh_token = parts[2] if len(parts) >= 3 else ""
-        client_id = parts[3] if len(parts) >= 4 else "0000000040170455"
+        parsed = parse_hotmail_line(mail_line) if mail_line else None
+        if parsed:
+            email_addr = parsed["email"]
+            refresh_token = email_info.get("refresh_token") or parsed["refresh_token"]
+            client_id = email_info.get("client_id") or parsed["client_id"]
+        else:
+            parts = [p.strip() for p in mail_line.split("|")]
+            refresh_token = email_info.get("refresh_token") or (parts[2] if len(parts) >= 3 else "")
+            client_id = email_info.get("client_id") or (parts[3] if len(parts) >= 4 else "0000000040170455")
         reader = HotmailOTPReader(email_addr, refresh_token, client_id)
         otp = reader.wait_for_facebook_otp(timeout=timeout, poll_interval=3)
         uid = getattr(reader, "last_uid", "") or "NO_UID"
@@ -341,7 +365,7 @@ def randomize_full_device_identity(device_id: str, app_pkg: str = "com.facebook.
                 port = int(device_id.split(":")[1])
                 ld_index = max(0, (port - 5555) // 2)
         if ld_index >= 0:
-            ldconsole = Path(r"D:\LDPlayer\LDPlayer9\ldconsole.exe")
+            ldconsole = Path(LD_PATH) / "ldconsole.exe"
             if ldconsole.exists():
                 subprocess.run(
                     [
@@ -405,16 +429,26 @@ def run_single_reg_and_appeal(
     custom_pwd: str = "MatKhau2026VN",
     mail_source: str = "auto",
     mail_domain: str = "all",
-    appeal: bool = True
+    appeal: bool = True,
+    max_device_wait_sec: float = 90,
+    reg_timeout_sec: float = 180.0,
+    splash_restart_sec: float = 35.0,
+    vpn_recover_sec: float = 55.0,
+    otp_timeout_sec: float = 90,
+    post_otp_watch_sec: float = 45.0,
+    post_otp_initial_delay: float = 4.0,
 ) -> bool:
     """
     Chạy trọn gói 1 tài khoản:
     Đăng ký Facebook Lite -> Nhận OTP -> Bấm Next -> Tự động phát hiện 282 -> Kháng giải Captcha & nộp Selfie -> Lưu kết quả!
     """
-    ready, live_device = ensure_device_ready(device_id, max_wait_sec=90)
+    ready, live_device = ensure_device_ready(device_id, max_wait_sec=max_device_wait_sec)
     if not ready:
         return False
     device_id = live_device
+
+    if not ensure_fb_lite_installed(device_id):
+        return False
 
     t0 = time.time()
     print("\n" + "=" * 65)
@@ -428,7 +462,8 @@ def run_single_reg_and_appeal(
     ho, name, birth_date = prompt_profile()
     ho_clean = strip_accents(ho)
     name_clean = strip_accents(name)
-    matkhau = custom_pwd if (pwd_mode == "custom" and custom_pwd) else generate_random_password()
+    full_name_clean = f"{ho_clean} {name_clean}"
+    matkhau = custom_pwd if (pwd_mode == "custom" and custom_pwd) else generate_random_password(exclude_name=full_name_clean)
     gtinh = random.choice(["Nữ", "Nam"])
     print(f"👤 Hồ sơ: {ho_clean} {name_clean} | {gtinh} | {birth_date} | Mật khẩu: {matkhau}")
 
@@ -439,9 +474,18 @@ def run_single_reg_and_appeal(
         if not hot_line:
             print("❌ Đã hết tài khoản Hotmail trong hotmail_list.txt! (Chế độ: Chỉ dùng Hotmail)")
             return False
-        p = [x.strip() for x in hot_line.split("|")]
-        email_info = {"source": "hotmail", "email": p[0], "raw_line": hot_line}
-        print(f"📧 Sử dụng Hotmail OAuth2: {p[0]}")
+        parsed_hm = parse_hotmail_line(hot_line)
+        if not parsed_hm:
+            print("❌ Dòng Hotmail không hợp lệ trong hotmail_list.txt!")
+            return False
+        email_info = {
+            "source": "hotmail",
+            "email": parsed_hm["email"],
+            "raw_line": parsed_hm["normalized"],
+            "refresh_token": parsed_hm["refresh_token"],
+            "client_id": parsed_hm["client_id"],
+        }
+        print(f"📧 Sử dụng Hotmail OAuth2: {parsed_hm['email']}")
     elif mail_source == "freemail":
         email_info = create_tempmail_account(ho, name, domain=mail_domain)
         if email_info:
@@ -452,10 +496,17 @@ def run_single_reg_and_appeal(
     else:  # "auto" (ưu tiên Hotmail, nếu hết thì sang Free Mail)
         hot_line = pop_hotmail_account()
         if hot_line:
-            p = [x.strip() for x in hot_line.split("|")]
-            email_info = {"source": "hotmail", "email": p[0], "raw_line": hot_line}
-            print(f"📧 Sử dụng Hotmail OAuth2: {p[0]}")
-        else:
+            parsed_hm = parse_hotmail_line(hot_line)
+            if parsed_hm:
+                email_info = {
+                    "source": "hotmail",
+                    "email": parsed_hm["email"],
+                    "raw_line": parsed_hm["normalized"],
+                    "refresh_token": parsed_hm["refresh_token"],
+                    "client_id": parsed_hm["client_id"],
+                }
+                print(f"📧 Sử dụng Hotmail OAuth2: {parsed_hm['email']}")
+        if not email_info:
             email_info = create_tempmail_account(ho, name, domain=mail_domain)
             if email_info:
                 print(f"📧 Hotmail trống -> Fallback sang Free Tempmail: {email_info['email']}")
@@ -463,7 +514,7 @@ def run_single_reg_and_appeal(
                 print("❌ Không có tài khoản Hotmail và không tạo được Tempmail. Vui lòng kiểm tra hotmail_list.txt hoặc local_settings.json!")
                 return False
 
-    email_addr = email_info["email"]
+    email_addr = extract_clean_email(email_info["email"]) or str(email_info["email"]).strip()
 
     # 4. Làm sạch môi trường thiết bị sâu 7 tầng (Đổi phần cứng LDPlayer, Android ID, GSF, xóa tài khoản Google)
     randomize_full_device_identity(device_id, LITE_PKG)
@@ -477,10 +528,13 @@ def run_single_reg_and_appeal(
     # 5. Vòng lặp đăng ký tài khoản (State-based)
     done_actions = set()
     last_click = {}
-    deadline = time.time() + 180
+    deadline = time.time() + reg_timeout_sec
     otp_code = None
     final_uid = "NO_UID"
     last_active_time = time.time()
+    splash_restarted = False
+    fg_check_sec = min(15.0, float(splash_restart_sec) * 0.5)
+    launcher_recover_cnt = 0
 
     reg_success = False
 
@@ -488,37 +542,77 @@ def run_single_reg_and_appeal(
         time.sleep(0.2)
         now = time.time()
 
-        # Xử lý các popup che màn hình
-        handle_save_login_and_popups(d)
-
         try:
             xml = d.dump_hierarchy()
         except Exception:
             continue
         xml_l = xml.lower()
 
+        # Kiểm tra popup giới hạn spam Facebook TRƯỚC handle_save_login_and_popups
+        # (nếu để handle_save_login_and_popups bấm OK trước, nhánh xoay Proxy bên dưới sẽ bị che mất)
+        if any(k in xml_l for k in ["không thể sử dụng tính năng này", "bảo vệ cộng đồng", "giới hạn tần suất"]):
+            print("⚠️ Bị Facebook giới hạn tính năng (Spam limit) trên IP này! Tiến hành xoay IP Proxy và làm sạch thiết bị...")
+            if d(text="OK").exists:
+                d(text="OK").click()
+            elif d(text="Ok").exists:
+                d(text="Ok").click()
+            else:
+                d.click(586, 663)
+            time.sleep(1)
+            rotate_proxy_and_update_postern(device_id, proxy_idx=proxy_idx)
+            subprocess.run([ADB_BIN, "-s", device_id, "shell", "rm", "-rf", "/sdcard/.facebook", "/sdcard/Android/data/com.facebook.lite"], capture_output=True)
+            new_aid = secrets.token_hex(8)
+            subprocess.run([ADB_BIN, "-s", device_id, "shell", "settings", "put", "secure", "android_id", new_aid], capture_output=True)
+            subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "force-stop", LITE_PKG], capture_output=True)
+            subprocess.run([ADB_BIN, "-s", device_id, "shell", "pm", "clear", LITE_PKG], capture_output=True)
+            subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "start", "-n", "com.facebook.lite/.MainActivity"], capture_output=True)
+            time.sleep(2)
+            done_actions.clear()
+            last_active_time = time.time()
+            splash_restarted = False
+            continue
+
+        # Xử lý các popup che màn hình (Smart Lock, cấp quyền, Save login info...)
+        if handle_save_login_and_popups(d):
+            last_active_time = time.time()
+            splash_restarted = False
+            continue
+
         # Watchdog chống treo màn hình tải FB Lite (Chỉ kích hoạt khi kẹt màn hình splash ban đầu)
-        if now - last_active_time > 15:
+        if now - last_active_time > fg_check_sec:
             cur_app = ""
             try:
                 cur_app = d.app_current().get("package", "")
             except Exception:
                 pass
             if cur_app and cur_app != LITE_PKG:
+                launcher_recover_cnt += 1
+                if launcher_recover_cnt >= 5:
+                    print(f"❌ [{device_id}] Không thể mở {LITE_PKG} sau 5 lần (ứng dụng chưa cài hoặc crash liên tục).")
+                    return False
                 print(f"👉 Ứng dụng {cur_app} đang che khuất FB Lite -> Đang đưa FB Lite trở lại...")
                 d.press("home")
                 time.sleep(0.3)
                 subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "start", "-n", "com.facebook.lite/.MainActivity"], capture_output=True)
                 last_active_time = now
-            elif "name_typed" not in done_actions and (now - last_active_time > 35):
-                print("⚠️ FB Lite bị kẹt màn hình tải ban đầu quá 35s -> Đang khởi động lại FB Lite...")
+                splash_restarted = False
+            elif cur_app == LITE_PKG:
+                launcher_recover_cnt = 0
+                if "name_typed" not in done_actions and not splash_restarted and (now - last_active_time > splash_restart_sec):
+                    print(f"⚠️ FB Lite bị kẹt màn hình tải ban đầu quá {splash_restart_sec:.0f}s -> Đang khởi động lại FB Lite...")
+                    subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "force-stop", LITE_PKG], capture_output=True)
+                    time.sleep(1)
+                    subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "start", "-n", "com.facebook.lite/.MainActivity"], capture_output=True)
+                    splash_restarted = True
+            elif "name_typed" not in done_actions and not splash_restarted and (now - last_active_time > splash_restart_sec):
+                print(f"⚠️ FB Lite bị kẹt màn hình tải ban đầu quá {splash_restart_sec:.0f}s -> Đang khởi động lại FB Lite...")
                 subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "force-stop", LITE_PKG], capture_output=True)
                 time.sleep(1)
                 subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "start", "-n", "com.facebook.lite/.MainActivity"], capture_output=True)
-                last_active_time = now
+                splash_restarted = True
 
-        if "name_typed" not in done_actions and (now - last_active_time > 55):
-            print("⚠️ FB Lite không tải được sau 32s (Proxy chập chờn) -> Tự động kích hoạt lại VPN Postern...")
+        if "name_typed" not in done_actions and (now - last_active_time > vpn_recover_sec):
+            print(f"⚠️ FB Lite không tải được sau {vpn_recover_sec:.0f}s (Proxy chập chờn) -> Tự động kích hoạt lại VPN Postern...")
             try:
                 d.app_start("com.tunnelworkshop.postern")
                 time.sleep(0.8)
@@ -543,27 +637,7 @@ def run_single_reg_and_appeal(
             time.sleep(1)
             subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "start", "-n", "com.facebook.lite/.MainActivity"], capture_output=True)
             last_active_time = now
-
-        # Kiểm tra popup giới hạn spam Facebook ("Bạn hiện không thể sử dụng tính năng này")
-        if any(k in xml_l for k in ["không thể sử dụng tính năng này", "bảo vệ cộng đồng", "giới hạn tần suất"]):
-            print("⚠️ Bị Facebook giới hạn tính năng (Spam limit) trên IP này! Tiến hành xoay IP Proxy và làm sạch thiết bị...")
-            if d(text="OK").exists:
-                d(text="OK").click()
-            elif d(text="Ok").exists:
-                d(text="Ok").click()
-            else:
-                d.click(586, 663)
-            time.sleep(1)
-            rotate_proxy_and_update_postern(device_id, proxy_idx=proxy_idx)
-            subprocess.run([ADB_BIN, "-s", device_id, "shell", "rm", "-rf", "/sdcard/.facebook", "/sdcard/Android/data/com.facebook.lite"], capture_output=True)
-            new_aid = secrets.token_hex(8)
-            subprocess.run([ADB_BIN, "-s", device_id, "shell", "settings", "put", "secure", "android_id", new_aid], capture_output=True)
-            subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "force-stop", LITE_PKG], capture_output=True)
-            subprocess.run([ADB_BIN, "-s", device_id, "shell", "pm", "clear", LITE_PKG], capture_output=True)
-            subprocess.run([ADB_BIN, "-s", device_id, "shell", "am", "start", "-n", "com.facebook.lite/.MainActivity"], capture_output=True)
-            time.sleep(2)
-            done_actions.clear()
-            continue
+            splash_restarted = False
 
         # Đóng popup chọn ngôn ngữ thừa nếu app đã là Tiếng Việt
         if d(textContains="Chọn ngôn ngữ").exists:
@@ -578,6 +652,7 @@ def run_single_reg_and_appeal(
         is_main_login_screen = (d(text="Số di động hoặc email").exists or d(text="Mật khẩu").exists or d(text="Quên mật khẩu?").exists) and (d(description="Tạo tài khoản mới").exists or d(text="Tạo tài khoản mới").exists)
         if is_main_login_screen and "name_typed" in done_actions:
             last_active_time = now
+            splash_restarted = False
             print("👉 Phát hiện bị văng về màn hình đăng nhập -> Bắt đầu lại tiến trình tạo tài khoản mới...")
             done_actions.clear()
             safe_click(d(description="Tạo tài khoản mới")) or safe_click(d(text="Tạo tài khoản mới"))
@@ -588,6 +663,7 @@ def run_single_reg_and_appeal(
         # Nút Tạo tài khoản mới
         if "name_typed" not in done_actions and (d(description="Tạo tài khoản mới").exists or d(text="Tạo tài khoản mới").exists):
             last_active_time = now
+            splash_restarted = False
             if now - last_click.get("create_acc", 0) > 1.5:
                 print("👉 Bấm 'Tạo tài khoản mới'...")
                 safe_click(d(description="Tạo tài khoản mới")) or safe_click(d(text="Tạo tài khoản mới"))
@@ -598,6 +674,7 @@ def run_single_reg_and_appeal(
         # Nút Bắt đầu
         if (d(description="Bắt đầu").exists or d(text="Bắt đầu").exists) and not (d(description="Đăng nhập").exists or d(text="Đăng nhập").exists):
             last_active_time = now
+            splash_restarted = False
             if now - last_click.get("start", 0) > 1.5:
                 print("👉 Bấm 'Bắt đầu'...")
                 safe_click(d(description="Bắt đầu")) or safe_click(d(text="Bắt đầu"))
@@ -608,6 +685,7 @@ def run_single_reg_and_appeal(
         # Nút "Không, tạo tài khoản mới"
         if d(descriptionContains="Không, tạo tài khoản mới").exists or d(textContains="Không, tạo tài khoản mới").exists:
             last_active_time = now
+            splash_restarted = False
             if now - last_click.get("no_create_acc", 0) > 1.5:
                 print("👉 Bấm 'Không, tạo tài khoản mới'...")
                 safe_click(d(descriptionContains="Không, tạo tài khoản mới")) or safe_click(d(textContains="Không, tạo tài khoản mới"))
@@ -618,6 +696,7 @@ def run_single_reg_and_appeal(
         # Màn hình Điền Họ & Tên
         if (d(textContains="Bạn tên gì").exists or d(descriptionContains="Bạn tên gì").exists or (d(textContains="Họ").exists and d(textContains="Tên").exists)):
             last_active_time = now
+            splash_restarted = False
             edits = d(className="android.widget.EditText")
             if "name_typed" not in done_actions or d(textContains="Không được để trống tên").exists:
                 print(f"👉 Điền Họ ({ho_clean}) & Tên ({name_clean})...")
@@ -643,7 +722,7 @@ def run_single_reg_and_appeal(
                     safe_click(d(descriptionContains="Tên"))
                     fast_input_text(device_id, name_clean)
                 done_actions.add("name_typed")
-                last_click["name_next"] = now
+                last_click["name_next"] = 0
             if now - last_click.get("name_next", 0) > 1.2:
                 safe_click(d(description="Tiếp")) or safe_click(d(text="Tiếp"))
                 last_click["name_next"] = now
@@ -653,46 +732,26 @@ def run_single_reg_and_appeal(
         # Màn hình Ngày sinh
         if d(descriptionContains="Ngày sinh").exists or d(textContains="Ngày sinh").exists:
             last_active_time = now
+            splash_restarted = False
             if "bday_done" not in done_actions:
-                print("👉 Đang cuộn thay đổi Ngày, Tháng và Năm sinh (<2000)...")
-                d.click(360, 458)
-                time.sleep(0.4)
-
-                # 1. Cuộn đổi Ngày (Cột 1: X=208)
-                for _ in range(random.randint(2, 6)):
-                    d.swipe(208, 550, 208, 750, duration=0.03) if random.random() > 0.5 else d.swipe(208, 750, 208, 550, duration=0.03)
-                    time.sleep(0.04)
-
-                # 2. Cuộn đổi Tháng (Cột 2: X=360)
-                for _ in range(random.randint(2, 6)):
-                    d.swipe(360, 550, 360, 750, duration=0.03) if random.random() > 0.5 else d.swipe(360, 750, 360, 550, duration=0.03)
-                    time.sleep(0.04)
-
-                # 3. Cuộn Năm sinh về trước năm 2000 (Cột 3: X=512)
-                # Vuốt 9-10 lần đảm bảo năm lùi sâu về 1990 - 1998 (< 2000)
-                for _ in range(10):
-                    d.swipe(512, 530, 512, 850, duration=0.04)
-                    time.sleep(0.04)
-
-                time.sleep(0.2)
-                for btn_text in ["Chọn", "Đặt", "Set", "OK"]:
-                    try:
-                        btn = d(text=btn_text)
-                        if btn.exists:
-                            safe_click(btn)
-                            break
-                    except Exception:
-                        pass
+                chosen_bd = select_exact_birthday_on_datepicker(d, device_id, birth_date)
                 try:
-                    btn_desc = d(description="Chọn")
-                    if btn_desc.exists:
-                        safe_click(btn_desc)
+                    chosen_yr = int(str(chosen_bd).split("-")[0])
                 except Exception:
-                    pass
-                time.sleep(0.25)
-                done_actions.add("bday_done")
-                last_click["bday_next"] = now
-            if now - last_click.get("bday_next", 0) > 1.2:
+                    chosen_yr = 2026
+                if chosen_yr < 2000:
+                    birth_date = chosen_bd
+                    done_actions.add("bday_done")
+                    last_click["bday_next"] = 0
+                else:
+                    bday_fail = last_click.get("bday_retry_cnt", 0) + 1
+                    last_click["bday_retry_cnt"] = bday_fail
+                    if bday_fail >= 3:
+                        print("❌ Không đặt được năm sinh < 2000 sau 3 lần thử -> Dừng để tránh reg nick 0 tuổi!")
+                        return False
+                    time.sleep(0.4)
+                    continue
+            if "bday_done" in done_actions and now - last_click.get("bday_next", 0) > 1.2:
                 safe_click(d(description="Tiếp")) or safe_click(d(text="Tiếp"))
                 last_click["bday_next"] = now
             time.sleep(0.3)
@@ -702,11 +761,12 @@ def run_single_reg_and_appeal(
         is_login = d(description="Đăng nhập").exists or d(text="Đăng nhập").exists or d(description="Tạo tài khoản mới").exists or d(text="Tạo tài khoản mới").exists
         if not is_login and (d(textContains="Giới tính").exists or d(descriptionContains="Giới tính").exists or d(text="Nữ").exists or d(text="Nam").exists):
             last_active_time = now
+            splash_restarted = False
             if "gender_selected" not in done_actions:
                 print(f"👉 Chọn giới tính: {gtinh}...")
                 safe_click(d(description=gtinh)) or safe_click(d(text=gtinh)) or safe_click(d(text="Nữ"))
                 done_actions.add("gender_selected")
-                last_click["gender_next"] = now
+                last_click["gender_next"] = 0
                 time.sleep(0.15)
             if now - last_click.get("gender_next", 0) > 1.2:
                 safe_click(d(description="Tiếp")) or safe_click(d(text="Tiếp"))
@@ -717,6 +777,7 @@ def run_single_reg_and_appeal(
         # Màn hình Số di động -> Chuyển sang Email
         if d(description="Đăng ký bằng email").exists or d(descriptionContains="bằng email").exists or d(textContains="bằng email").exists:
             last_active_time = now
+            splash_restarted = False
             if now - last_click.get("switch_email", 0) > 1.2:
                 print("👉 Bấm 'Đăng ký bằng email'...")
                 safe_click(d(description="Đăng ký bằng email")) or safe_click(d(descriptionContains="bằng email")) or safe_click(d(textContains="bằng email"))
@@ -727,22 +788,50 @@ def run_single_reg_and_appeal(
         # Màn hình Điền Email
         if not is_login and (d(textContains="Email của bạn là gì").exists or d(descriptionContains="Email của bạn là gì").exists or (d(text="Email").exists and not d(text="Mật khẩu").exists)):
             last_active_time = now
-            if "email_typed" not in done_actions or d(textContains="Nhập địa chỉ email hợp lệ").exists:
-                print(f"👉 Điền email: {email_addr}...")
-                ed = d(className="android.widget.EditText")
-                if ed.exists:
-                    try:
-                        ed.clear_text()
-                        time.sleep(0.08)
-                        ed.set_text(email_addr)
-                    except Exception:
-                        safe_click(ed)
-                        fast_input_text(device_id, email_addr)
-                elif d(descriptionContains="Email").exists:
-                    safe_click(d(descriptionContains="Email"))
-                    fast_input_text(device_id, email_addr)
+            splash_restarted = False
+            has_email_err, is_email_used = detect_email_rejection(d, xml_l)
+            if "email_typed" in done_actions and has_email_err and (now - last_click.get("email_next", 0) > 1.0):
+                email_retry_cnt = last_click.get("email_retry_cnt", 0)
+                email_swap_cnt = last_click.get("email_swap_cnt", 0)
+                if email_retry_cnt == 0 and not is_email_used:
+                    print(f"⚠️ Facebook báo Email chưa hợp lệ -> Xóa sạch và nhập lại '{email_addr}'...")
+                    last_click["email_retry_cnt"] = 1
+                    done_actions.discard("email_typed")
+                elif email_swap_cnt < 3:
+                    new_email_info = None
+                    if mail_source in ("hotmail", "auto"):
+                        next_hot = pop_hotmail_account()
+                        parsed_next = parse_hotmail_line(next_hot) if next_hot else None
+                        if parsed_next:
+                            new_email_info = {
+                                "source": "hotmail",
+                                "email": parsed_next["email"],
+                                "raw_line": parsed_next["normalized"],
+                                "refresh_token": parsed_next["refresh_token"],
+                                "client_id": parsed_next["client_id"],
+                            }
+                    if not new_email_info and mail_source in ("freemail", "auto"):
+                        new_email_info = create_tempmail_account(ho, name, domain=mail_domain)
+                    if not new_email_info:
+                        print(f"❌ Facebook từ chối email '{email_addr}' và không còn email dự phòng khả dụng!")
+                        return False
+                    print(f"⚠️ Facebook từ chối email '{email_addr}' -> Tự động bỏ qua và đổi sang Email mới: {new_email_info['email']}")
+                    email_info = new_email_info
+                    email_addr = extract_clean_email(email_info["email"]) or str(email_info["email"]).strip()
+                    last_click["email_swap_cnt"] = email_swap_cnt + 1
+                    last_click["email_retry_cnt"] = 0
+                    done_actions.discard("email_typed")
+                else:
+                    print("❌ Đã thử đổi 3 email nhưng đều bị Facebook từ chối -> Dừng vòng này.")
+                    return False
+
+            if "email_typed" not in done_actions:
+                clean_em = extract_clean_email(email_addr) or str(email_addr).strip()
+                email_addr = clean_em
+                print(f"👉 Điền email: {clean_em}...")
+                clear_and_type_email_verified(d, device_id, clean_em)
                 done_actions.add("email_typed")
-                last_click["email_next"] = now
+                last_click["email_next"] = 0
                 time.sleep(0.15)
             if now - last_click.get("email_next", 0) > 1.2:
                 safe_click(d(description="Tiếp")) or safe_click(d(text="Tiếp"))
@@ -759,13 +848,14 @@ def run_single_reg_and_appeal(
         )
         if is_pass_screen:
             last_active_time = now
+            splash_restarted = False
             has_pass_error = d(textContains="quá ngắn").exists or d(textContains="dễ đoán").exists
 
             # Nếu đã từng bấm Tiếp mà Facebook báo lỗi quá ngắn hoặc dễ đoán -> Tạo pass mới siêu mạnh và điền lại (tối đa 2 lần)
             pass_retry_cnt = last_click.get("pass_retry_cnt", 0)
             if "pass_typed" in done_actions and has_pass_error and (now - last_click.get("pass_next", 0) > 1.5) and pass_retry_cnt < 2:
                 print("⚠️ Facebook báo lỗi mật khẩu (quá ngắn hoặc dễ đoán)! Đang tạo lại mật khẩu mới siêu mạnh...")
-                matkhau = custom_pwd if (pwd_mode == "custom" and custom_pwd) else generate_random_password(exclude_name=name_clean)
+                matkhau = generate_random_password(exclude_name=full_name_clean)
                 last_click["pass_retry_cnt"] = pass_retry_cnt + 1
                 done_actions.discard("pass_typed")
                 edits = d(className="android.widget.EditText")
@@ -843,6 +933,7 @@ def run_single_reg_and_appeal(
         # Màn hình Lưu thông tin / Điều khoản "Tôi đồng ý"
         if d(description="Tôi đồng ý").exists or d(text="Tôi đồng ý").exists or d(description="I agree").exists:
             last_active_time = now
+            splash_restarted = False
             if now - last_click.get("agree", 0) > 1.5:
                 print("👉 Bấm 'Tôi đồng ý' điều khoản Meta...")
                 safe_click(d(description="Tôi đồng ý")) or safe_click(d(text="Tôi đồng ý")) or safe_click(d(description="I agree"))
@@ -886,6 +977,7 @@ def run_single_reg_and_appeal(
         )
         if is_282_early and ("pass_typed" in done_actions or "agree" in last_click):
             last_active_time = now
+            splash_restarted = False
             print("🚨 PHÁT HIỆN CHECKPOINT 282 NGAY TRONG TIẾN TRÌNH ĐĂNG KÝ! Chuyển sang giải Checkpoint...")
             reg_success = True
             break
@@ -893,6 +985,7 @@ def run_single_reg_and_appeal(
         # 5.10 Màn hình Thêm ảnh đại diện / Bỏ qua (Đã reg thành công vào thẳng trong)
         if any(k in xml_l for k in ["thêm ảnh", "add picture", "thêm ảnh đại diện", "choose a picture"]):
             last_active_time = now
+            splash_restarted = False
             print("👉 Phát hiện màn hình thêm ảnh đại diện -> Bấm 'Bỏ qua'...")
             safe_click(d(text="Bỏ qua")) or safe_click(d(description="Bỏ qua")) or safe_click(d(text="Skip")) or safe_click(d(description="Skip"))
             time.sleep(1.0)
@@ -900,20 +993,11 @@ def run_single_reg_and_appeal(
             break
 
         # 5.11 Màn hình Nhập mã xác nhận OTP (Nhận diện toàn diện cả tiếng Anh lẫn tiếng Việt)
-        is_otp_screen = any(k in xml_l for k in [
-            "confirmation code", "enter the confirmation code", "didn't get the code",
-            "nhập mã xác nhận", "mã gồm 5 chữ số", "mã xác nhận", "chúng tôi đã gửi mã",
-            "tôi không nhận được mã", "xác nhận tài khoản của bạn", "xác nhận tài khoản",
-            "gửi lại mã", "gửi lại mã qua email"
-        ]) or (
-            d(className="android.widget.EditText").exists and any(k in xml_l for k in [
-                "xác nhận", "confirmation", "5 chữ số", "5-digit", "didn't get", "không nhận được"
-            ])
-        )
-        if is_otp_screen:
+        if is_otp_confirmation_screen(d, xml_l):
             last_active_time = now
+            splash_restarted = False
             if not otp_code:
-                otp_code, fetched_uid = wait_for_otp_and_uid(email_info, timeout=90)
+                otp_code, fetched_uid = wait_for_otp_and_uid(email_info, timeout=otp_timeout_sec)
                 if not otp_code:
                     print("❌ Không nhận được mã OTP từ Email.")
                     return False
@@ -921,17 +1005,37 @@ def run_single_reg_and_appeal(
                 if fetched_uid != "NO_UID":
                     final_uid = fetched_uid
 
-                # Điền mã OTP
-                if d(className="android.widget.EditText").exists:
-                    safe_click(d(className="android.widget.EditText"))
-                elif d(descriptionContains="Confirmation code").exists:
-                    safe_click(d(descriptionContains="Confirmation code"))
-                fast_input_text(device_id, otp_code)
-                time.sleep(0.3)
-                safe_click(d(description="Next")) or safe_click(d(text="Next")) or safe_click(d(description="Tiếp")) or safe_click(d(text="Tiếp"))
-                time.sleep(2.0)
-                reg_success = True
-                break
+            otp_verified = False
+            invalid_otp = False
+            for attempt in range(1, 4):
+                print(f"👉 Điền và gửi mã OTP ({otp_code}) [lần {attempt}/3]...")
+                enter_and_submit_otp_code(d, device_id, otp_code)
+                t_verify = time.time() + 2.5
+                while time.time() < t_verify:
+                    time.sleep(0.5)
+                    try:
+                        curr_pkg = (d.app_current() or {}).get("package", "")
+                        chk_xml = d.dump_hierarchy() or ""
+                    except Exception:
+                        curr_pkg, chk_xml = "", ""
+                    chk_xml_l = chk_xml.lower()
+                    if any(err_k in chk_xml_l for err_k in ["mã không hợp lệ", "invalid code", "code doesn't match", "incorrect code"]):
+                        print("❌ Facebook báo mã OTP không hợp lệ hoặc không khớp!")
+                        invalid_otp = True
+                        break
+                    if (not curr_pkg or curr_pkg == LITE_PKG) and chk_xml_l and not is_otp_confirmation_screen(d, chk_xml_l):
+                        otp_verified = True
+                        break
+                if otp_verified or invalid_otp:
+                    break
+
+            if not otp_verified:
+                print("❌ Đã thử nhập OTP nhưng màn hình vẫn chưa chuyển khỏi bước xác nhận mã -> Không đánh dấu LIVE!")
+                return False
+
+            print("✅ Đã điền và xác nhận mã OTP thành công!")
+            reg_success = True
+            break
 
     if not reg_success:
         print("❌ Không hoàn tất được bước đăng ký form Facebook Lite.")
@@ -943,7 +1047,7 @@ def run_single_reg_and_appeal(
     print("-" * 60)
 
     # Đợi 4-6s để Facebook xử lý và trích xuất UID từ shared_prefs nếu chưa có
-    time.sleep(4)
+    time.sleep(post_otp_initial_delay)
     if final_uid == "NO_UID":
         final_uid = get_fb_lite_uid(device_id, retries=4, delay=0.8)
     if final_uid != "NO_UID":
@@ -951,10 +1055,12 @@ def run_single_reg_and_appeal(
 
     appeal_status = "N/A - LIVE"
     account_status = "LIVE"
+    confirmed_live_ui = False
+    detected_282 = False
 
     # Kiểm tra liên tục 45 giây xem có dính Checkpoint 282 hay không
     t_check = time.time()
-    while time.time() - t_check < 45:
+    while time.time() - t_check < post_otp_watch_sec:
         # Tự động bấm Lưu thông tin đăng nhập nếu hỏi
         handle_save_login_and_popups(d)
 
@@ -987,6 +1093,7 @@ def run_single_reg_and_appeal(
         )
 
         if is_282:
+            detected_282 = True
             if appeal:
                 print("\n" + "=" * 60)
                 print("🚨 PHÁT HIỆN CHECKPOINT 282! TỰ ĐỘNG KÍCH HOẠT OMOCAPTCHA AI & NỘP SELFIE...")
@@ -1007,13 +1114,25 @@ def run_single_reg_and_appeal(
             break
 
         # Nếu đã vào Newsfeed hoặc màn hình Thêm ảnh đại diện -> Live
-        if any(k in curr_l for k in ["thêm ảnh", "bỏ qua", "chào mừng", "tin nhắn", "bảng feed", "bạn bè"]):
+        if any(k in curr_l for k in ["thêm ảnh", "bỏ qua", "chào mừng", "tin nhắn", "bảng feed", "bạn bè", "tìm bạn bè"]):
             print(f"🎉 TÀI KHOẢN ĐÃ VÀO THẲNG MẠNG XÃ HỘI (LIVE)! Không bị checkpoint 282.")
+            confirmed_live_ui = True
             appeal_status = "N/A - LIVE"
             account_status = "LIVE"
             break
 
         time.sleep(1.5)
+
+    # Không báo LIVE ảo nếu chưa vào được Bảng feed: đối chiếu Graph API nếu có UID
+    if not confirmed_live_ui and not detected_282:
+        api_st = check_uid_live(final_uid) if (final_uid and final_uid != "NO_UID") else "UNKNOWN"
+        if api_st == "LIVE":
+            account_status = "LIVE"
+            appeal_status = "N/A - LIVE"
+        else:
+            account_status = "DIE"
+            appeal_status = "CHƯA KHÁNG"
+            print(f"⚠️ Sau OTP chưa vào được Bảng feed (Graph check: {api_st}) -> Phân loại chuẩn: DIE | CHƯA KHÁNG (không báo LIVE ảo)!")
 
     # 7. Ghi nhận tài khoản vào file registered_accounts.txt chuẩn 10 cột
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

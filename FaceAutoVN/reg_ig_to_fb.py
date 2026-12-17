@@ -51,10 +51,10 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(SRC_DIR))
 
 # Đường dẫn ADB
-LD_PATH = r"D:\LDPlayer\LDPlayer9"
-ADB_BIN = os.path.join(LD_PATH, "adb.exe")
-if not os.path.exists(ADB_BIN):
-    ADB_BIN = str(PROJECT_ROOT / "scrcpy-win64-v3.3.1" / "adb.exe")
+from ldplayer_paths import find_adb_path, find_ldplayer_dir
+
+LD_PATH = str(find_ldplayer_dir())
+ADB_BIN = str(find_adb_path(PROJECT_ROOT))
 os.environ["ADBUTILS_ADB_PATH"] = ADB_BIN
 
 import uiautomator2 as u2
@@ -183,7 +183,7 @@ def find_blue_button_center(screenshot_path: str) -> tuple[int, int] | None:
 
 def run_single_reg_ig_to_fb(
     device_id: str,
-    proxy_idx: int = 0,
+    proxy_idx: int | None = None,
     pwd_mode: str = "random",
     custom_pwd: str = "MatKhau2026VN",
     mail_source: str = "auto",
@@ -233,22 +233,26 @@ def run_single_reg_ig_to_fb(
     if pwd_mode == "custom" and custom_pwd:
         matkhau = custom_pwd
     else:
-        matkhau = generate_random_password()
+        matkhau = generate_random_password(exclude_name=ho_ten)
 
     # Lấy Email: Ưu tiên Hotmail nếu chọn auto/hotmail
+    from hotmail_otp import extract_clean_email, parse_hotmail_line
     email_info = {}
     if mail_source == "hotmail":
         hot_line = pop_hotmail_account()
         if not hot_line:
             print(f"❌ [{device_id}] File hotmail_list.txt đã hết tài khoản!")
             return False
-        p = [x.strip() for x in hot_line.split("|")]
+        parsed_hm = parse_hotmail_line(hot_line)
+        if not parsed_hm:
+            print(f"❌ [{device_id}] Dòng Hotmail không hợp lệ!")
+            return False
         email_info = {
             "source": "hotmail",
-            "email": p[0],
-            "raw_line": hot_line,
-            "refresh_token": p[2] if len(p) >= 3 else "",
-            "client_id": p[3] if len(p) >= 4 else "0000000040170455"
+            "email": parsed_hm["email"],
+            "raw_line": parsed_hm["normalized"],
+            "refresh_token": parsed_hm["refresh_token"],
+            "client_id": parsed_hm["client_id"],
         }
     elif mail_source == "freemail":
         email_info = create_tempmail_account(ho_clean, name_clean, domain=mail_domain)
@@ -258,15 +262,16 @@ def run_single_reg_ig_to_fb(
     else: # auto
         hot_line = pop_hotmail_account()
         if hot_line:
-            p = [x.strip() for x in hot_line.split("|")]
-            email_info = {
-                "source": "hotmail",
-                "email": p[0],
-                "raw_line": hot_line,
-                "refresh_token": p[2] if len(p) >= 3 else "",
-                "client_id": p[3] if len(p) >= 4 else "0000000040170455"
-            }
-        else:
+            parsed_hm = parse_hotmail_line(hot_line)
+            if parsed_hm:
+                email_info = {
+                    "source": "hotmail",
+                    "email": parsed_hm["email"],
+                    "raw_line": parsed_hm["normalized"],
+                    "refresh_token": parsed_hm["refresh_token"],
+                    "client_id": parsed_hm["client_id"],
+                }
+        if not email_info:
             email_info = create_tempmail_account(ho_clean, name_clean, domain=mail_domain)
             if not email_info:
                 print(f"❌ [{device_id}] Không có Hotmail và không tạo được Tempmail!")
@@ -276,7 +281,7 @@ def run_single_reg_ig_to_fb(
         print(f"❌ [{device_id}] Không thể khởi tạo email đăng ký!")
         return False
 
-    email_addr = email_info.get("email")
+    email_addr = extract_clean_email(email_info.get("email")) or str(email_info.get("email")).strip()
     print(f"📋 Hồ sơ tạo tài khoản:")
     print(f"   👤 Họ & Tên: {ho_ten}")
     print(f"   🎂 Ngày sinh: {birth_date}")
@@ -295,7 +300,9 @@ def run_single_reg_ig_to_fb(
     launch_chrome_url(device_id, d, ig_signup_url, wait_sec=6)
 
     # Chụp ảnh kiểm tra màn hình hiện tại
-    temp_screen = PROJECT_ROOT / f"ig_screen_{device_id.replace(':', '_')}.png"
+    outputs_dir = PROJECT_ROOT / "outputs"
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    temp_screen = outputs_dir / f"ig_screen_{device_id.replace(':', '_')}.png"
     d.screenshot(str(temp_screen))
 
     # 6. Bấm nút 'Đăng ký bằng email'
@@ -402,6 +409,7 @@ def run_single_reg_ig_to_fb(
 
     # 9. Điền thông tin cá nhân: Mật khẩu -> Ngày sinh -> Họ tên -> Username -> Đồng ý điều khoản
     print(f"✍️ [{device_id}] Đang hoàn tất các bước thông tin tài khoản trên Instagram...")
+    ig_reg_done = False
     for step_try in range(25):
         # A. Màn hình "Tạo mật khẩu"
         if d(text="Tạo mật khẩu").exists or d(text="Mật khẩu").exists:
@@ -512,7 +520,7 @@ def run_single_reg_ig_to_fb(
                 img = Image.open(str(temp_screen))
                 # Tọa độ ảnh Captcha chuẩn trên Instagram mobile: X: 40-680, Y: 480-680
                 cropped = img.crop((40, 480, 680, 680))
-                crop_path = PROJECT_ROOT / f"captcha_{device_id.replace(':', '_')}.png"
+                crop_path = outputs_dir / f"captcha_{device_id.replace(':', '_')}.png"
                 cropped.save(str(crop_path))
                 captcha_code = solve_image_captcha(crop_path)
                 if captcha_code:
@@ -539,16 +547,22 @@ def run_single_reg_ig_to_fb(
         # H. Màn hình thêm ảnh đại diện / Bỏ qua
         if d(text="Thêm ảnh đại diện").exists or d(text="Bỏ qua").exists:
             print(f"👉 [{device_id}] Bấm 'Bỏ qua'...")
-            d(text="Bỏ qua").click()
+            safe_click(d(text="Bỏ qua")) or safe_click(d(description="Bỏ qua")) or safe_click(d(text="Skip"))
             time.sleep(3)
+            ig_reg_done = True
             break
 
         # I. Đã vào trang chủ Instagram
         if d(text="Tìm kiếm").exists or d(text="Trang chủ").exists or d(description="Trang chủ").exists or d(text="Instagram").exists:
             print(f"✅ [{device_id}] Đăng ký tài khoản Instagram thành công!")
+            ig_reg_done = True
             break
 
         time.sleep(2)
+
+    if not ig_reg_done:
+        print(f"❌ [{device_id}] Không hoàn tất được các bước tạo tài khoản Instagram (timeout)!")
+        return False
 
     # Lưu ngay nick Instagram vừa tạo thành công để không bao giờ bị mất nick
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -695,7 +709,7 @@ def run_full_pipeline(
         try:
             ok = run_single_reg_ig_to_fb(
                 device_id=device_id,
-                proxy_idx=proxy_idx or 0,
+                proxy_idx=proxy_idx,
                 pwd_mode=pwd_mode,
                 custom_pwd=custom_pwd,
                 mail_source=mail_source,

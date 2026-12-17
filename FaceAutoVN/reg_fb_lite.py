@@ -35,12 +35,6 @@ from datetime import datetime
 os.environ["AUTO_PROFILE"] = "1"
 os.environ["AUTO_LOOP_REG"] = "1"
 
-# Thêm LDPlayer vào PATH hệ thống
-LD_PATH = r"D:\LDPlayer\LDPlayer9"
-if LD_PATH not in os.environ.get("PATH", ""):
-    os.environ["PATH"] = LD_PATH + os.pathsep + os.environ.get("PATH", "")
-os.environ["ADBUTILS_ADB_PATH"] = os.path.join(LD_PATH, "adb.exe")
-
 if hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -50,14 +44,23 @@ if hasattr(sys.stdout, "reconfigure"):
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 SRC_DIR = PROJECT_ROOT / "src" / "faceautovn"
-sys.path.insert(0, str(SRC_DIR))
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from ldplayer_paths import find_adb_path, find_ldplayer_dir
+
+# Thêm LDPlayer vào PATH hệ thống
+LD_PATH = str(find_ldplayer_dir())
+if os.path.isdir(LD_PATH) and LD_PATH not in os.environ.get("PATH", ""):
+    os.environ["PATH"] = LD_PATH + os.pathsep + os.environ.get("PATH", "")
+ADB_BIN = str(find_adb_path(PROJECT_ROOT))
+ADB_PATH = Path(ADB_BIN)
+os.environ["ADBUTILS_ADB_PATH"] = ADB_BIN
 
 import uiautomator2 as u2
 from user_profile import prompt_profile
-from hotmail_otp import HotmailOTPReader
+from hotmail_otp import HotmailOTPReader, extract_clean_email, parse_hotmail_line
 from postern_vpn import ensure_postern_installed, setup_postern_proxy
-
-ADB_BIN = os.path.join(LD_PATH, "adb.exe")
 LITE_PKG = "com.facebook.lite"
 CACHED_PROXY = None
 
@@ -117,14 +120,15 @@ def pop_hotmail_account():
     lines = mail_file.read_text(encoding="utf-8").splitlines()
     valid_indices = [
         i for i, line in enumerate(lines)
-        if line.strip() and not line.strip().startswith("#") and "|" in line
+        if parse_hotmail_line(line) is not None
     ]
     if not valid_indices:
         return None
     idx = valid_indices[0]
-    chosen = lines[idx].strip()
+    parsed = parse_hotmail_line(lines[idx])
+    chosen = parsed["normalized"] if parsed else lines[idx].strip()
     remaining = [line for i, line in enumerate(lines) if i != idx]
-    mail_file.write_text("\n".join(remaining) + "\n", encoding="utf-8")
+    mail_file.write_text("\n".join(remaining) + ("\n" if remaining else ""), encoding="utf-8")
     return chosen
 
 
@@ -177,39 +181,8 @@ def get_resolved_proxy(device_id: str = None, proxy_idx: int = None) -> str:
                     dev_idx = max(0, (port - 5554) // 2)
 
     entry = lines[dev_idx % len(lines)]
-    if ":" in entry and not entry.lower().startswith(("kiot:", "ww:", "tm:", "shoplike:", "http")):
-        return entry
-
-    import requests
-    lower = entry.lower()
-    provider, key = "kiot", entry
-    if lower.startswith("kiot:"):
-        provider, key = "kiot", entry.split(":", 1)[1].strip()
-    elif lower.startswith("ww:"):
-        provider, key = "ww", entry.split(":", 1)[1].strip()
-
-    try:
-        if provider == "kiot":
-            res = requests.get(f"https://api.kiotproxy.com/api/v1/proxies/new?key={key}", timeout=6).json()
-            code = res.get("code")
-            msg = res.get("message", "")
-            if code == 40001031 or "hết hạn" in str(msg).lower():
-                print(f"\n❌ [LỖI KIOTPROXY] Key Proxy #{dev_idx + 1} ({key[:10]}...) Key proxy đã hết hạn!")
-                print("👉 Vui lòng vào 'Cài Đặt Proxy' trên Tool để cập nhật Key mới.\n")
-                return ""
-            http_px = (res.get("data") or {}).get("http")
-            if not http_px:
-                # Chưa đến hạn đổi IP mới -> lấy IP Proxy hiện tại đang hoạt động
-                r2 = requests.get(f"https://api.kiotproxy.com/api/v1/proxies/current?key={key}", timeout=6).json()
-                http_px = (r2.get("data") or {}).get("http")
-                if http_px:
-                    print(f"⏳ Proxy #{dev_idx + 1} ({key[:10]}...): Chưa đến hạn đổi IP -> Dùng IP hiện tại: {http_px}")
-                else:
-                    print(f"\n❌ [LỖI KIOTPROXY] Key Proxy #{dev_idx + 1} ({key[:10]}...) {msg or 'Không lấy được Proxy'}!\n")
-            return http_px or ""
-    except Exception:
-        pass
-    return ""
+    from proxy_utils import resolve_proxy_entry
+    return resolve_proxy_entry(entry)
 
 
 def fast_input_text(device_id: str, text: str):
@@ -219,6 +192,503 @@ def fast_input_text(device_id: str, text: str):
     escaped = re.sub(r'([&;()|<>$`\\\'"#])', r'\\\1', safe_text)
     subprocess.run([ADB_BIN, "-s", device_id, "shell", f"input text {escaped}"],
                    capture_output=True, timeout=3)
+
+
+def ensure_fb_lite_installed(device_id: str) -> bool:
+    """
+    Đảm bảo com.facebook.lite đã được cài đặt đúng kiến trúc ABI (ưu tiên x86 trên máy ảo LDPlayer
+    để tránh crash libhoudini.so khi tải module động ở màn hình OTP).
+    """
+    apk_p = PROJECT_ROOT / "apk" / "facebook_lite.apk"
+    pkg_installed = False
+    try:
+        r = subprocess.run(
+            [ADB_BIN, "-s", device_id, "shell", f"pm path {LITE_PKG} || echo __MISSING__"],
+            capture_output=True, text=True, timeout=8,
+        )
+        out = (r.stdout or "").strip()
+        if "__MISSING__" not in out and r.returncode == 0 and out:
+            pkg_installed = True
+    except Exception:
+        pass
+
+    host_abi = ""
+    pkg_abi = ""
+    if pkg_installed:
+        try:
+            r_host = subprocess.run(
+                [ADB_BIN, "-s", device_id, "shell", "getprop ro.product.cpu.abi"],
+                capture_output=True, text=True, timeout=5,
+            )
+            host_abi = (r_host.stdout or "").strip().lower()
+            r_pkg = subprocess.run(
+                [ADB_BIN, "-s", device_id, "shell", f"dumpsys package {LITE_PKG}"],
+                capture_output=True, text=True, timeout=8,
+            )
+            m_abi = re.search(r"primaryCpuAbi=([^\s]+)", r_pkg.stdout or "")
+            if m_abi:
+                pkg_abi = m_abi.group(1).strip().lower()
+        except Exception:
+            pass
+
+    need_x86_swap = (
+        pkg_installed
+        and apk_p.exists()
+        and ("x86" in host_abi)
+        and pkg_abi.startswith("arm")
+    )
+    if pkg_installed and not need_x86_swap:
+        return True
+
+    if not apk_p.exists():
+        print(f"❌ [{device_id}] Chưa cài đặt {LITE_PKG} trên máy ảo và không tìm thấy {apk_p}!")
+        return False
+
+    if need_x86_swap:
+        print(f"♻️ [{device_id}] Phát hiện {LITE_PKG} đang chạy ABI {pkg_abi} (dễ crash libhoudini) -> Nâng cấp sang x86...")
+        subprocess.run([ADB_BIN, "-s", device_id, "shell", f"am force-stop {LITE_PKG}"], capture_output=True, timeout=5)
+        subprocess.run(
+            [ADB_BIN, "-s", device_id, "shell", f"su 0 rm -rf /data/data/{LITE_PKG}/app_modules/* /data/data/{LITE_PKG}/dex/* /data/data/{LITE_PKG}/code_cache/*"],
+            capture_output=True, timeout=8,
+        )
+    else:
+        print(f"📦 [{device_id}] Đang tự động cài đặt Facebook Lite ({apk_p.name})...")
+
+    install_cmds = []
+    if ("x86" in host_abi) or not host_abi:
+        install_cmds.append([ADB_BIN, "-s", device_id, "install", "--abi", "x86", "--bypass-low-target-sdk-block", "-r", str(apk_p)])
+    install_cmds.extend([
+        [ADB_BIN, "-s", device_id, "install", "--bypass-low-target-sdk-block", "-r", str(apk_p)],
+        [ADB_BIN, "-s", device_id, "install", "-r", str(apk_p)],
+    ])
+
+    for cmd in install_cmds:
+        ins = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        if ins.returncode == 0 and "Success" in ((ins.stdout or "") + (ins.stderr or "")):
+            print(f"✅ [{device_id}] Đã cài đặt thành công Facebook Lite!")
+            return True
+
+    if need_x86_swap:
+        subprocess.run([ADB_BIN, "-s", device_id, "uninstall", LITE_PKG], capture_output=True, timeout=30)
+        for cmd in install_cmds:
+            clean_cmd = [c for c in cmd if c != "-r"]
+            ins = subprocess.run(clean_cmd, capture_output=True, text=True, timeout=90)
+            if ins.returncode == 0 and "Success" in ((ins.stdout or "") + (ins.stderr or "")):
+                print(f"✅ [{device_id}] Đã cài đặt lại bản x86 Facebook Lite thành công!")
+                return True
+
+    print(f"❌ [{device_id}] Cài đặt Facebook Lite thất bại.")
+    return False
+
+
+def is_otp_confirmation_screen(d, xml_l: str = "") -> bool:
+    """Nhận diện màn hình nhập mã xác nhận OTP của Facebook Lite (Anh/Việt)."""
+    if not xml_l:
+        try:
+            xml_l = (d.dump_hierarchy() or "").lower()
+        except Exception:
+            xml_l = ""
+    if any(k in xml_l for k in [
+        "confirmation code", "enter the confirmation code", "didn't get the code",
+        "nhập mã xác nhận", "mã gồm 5 chữ số", "mã xác nhận", "chúng tôi đã gửi mã",
+        "tôi không nhận được mã", "xác nhận tài khoản của bạn", "xác nhận tài khoản",
+        "gửi lại mã", "gửi lại mã qua email",
+    ]):
+        return True
+    try:
+        if d(className="android.widget.EditText").exists and any(k in xml_l for k in [
+            "xác nhận", "confirmation", "5 chữ số", "5-digit", "didn't get", "không nhận được",
+        ]):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_soft_keyboard_visible(device_id: str) -> bool:
+    try:
+        res = subprocess.run(
+            [ADB_BIN, "-s", device_id, "shell", "dumpsys input_method"],
+            capture_output=True, text=True, timeout=3,
+        )
+        return "minputshown=true" in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def enter_and_submit_otp_code(d, device_id: str, otp_code: str) -> bool:
+    """
+    Đảm bảo Facebook Lite đang ở foreground, điền mã OTP vào ô xác nhận (hỗ trợ cả EditText lẫn Bloks)
+    và bấm Next / Tiếp / Tiếp tục.
+    """
+    # 1. Nếu FB Lite bị văng xuống nền trong lúc chờ Email -> Đưa lên lại trước khi nhập
+    try:
+        curr_pkg = (d.app_current() or {}).get("package", "")
+    except Exception:
+        curr_pkg = ""
+    if curr_pkg and curr_pkg != LITE_PKG:
+        print(f"👉 FB Lite bị đưa xuống nền ({curr_pkg}) trong lúc lấy OTP -> Khởi chạy lại trước khi điền mã...")
+        subprocess.run(
+            [ADB_BIN, "-s", device_id, "shell", "am", "start", "-n", f"{LITE_PKG}/.MainActivity"],
+            capture_output=True, timeout=5,
+        )
+        wait_fg = time.time() + 4.0
+        while time.time() < wait_fg:
+            time.sleep(0.4)
+            try:
+                if (d.app_current() or {}).get("package", "") == LITE_PKG:
+                    break
+            except Exception:
+                pass
+
+    # 2. Focus và nhập mã OTP
+    focused = False
+    typed_via_uia = False
+    try:
+        ed = d(className="android.widget.EditText")
+        if ed.exists:
+            focused = safe_click(ed)
+            time.sleep(0.15)
+            try:
+                ed.clear_text()
+                time.sleep(0.08)
+                ed.set_text(otp_code)
+                time.sleep(0.12)
+                cur_txt = (ed.get_text() or "").strip()
+                if otp_code in cur_txt:
+                    typed_via_uia = True
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    if not typed_via_uia:
+        if not focused:
+            for sel in [
+                d(descriptionContains="Confirmation code"),
+                d(textContains="Confirmation code"),
+                d(descriptionContains="Mã xác nhận"),
+                d(textContains="Mã xác nhận"),
+                d(descriptionContains="Enter code"),
+                d(textContains="Enter code"),
+            ]:
+                if safe_click(sel):
+                    focused = True
+                    break
+            if not focused:
+                d.click(360, 385)
+                focused = True
+            time.sleep(0.25)
+        fast_input_text(device_id, otp_code)
+        time.sleep(0.25)
+
+    # 3. Ẩn bàn phím CHỈ khi bàn phím ảo đang thực sự bật (tránh Press Back thoát khỏi màn hình OTP)
+    if _is_soft_keyboard_visible(device_id):
+        d.press("back")
+        time.sleep(0.2)
+
+    # 4. Bấm nút xác nhận (Next / Tiếp / Tiếp tục)
+    clicked_btn = (
+        safe_click(d(description="Next"))
+        or safe_click(d(text="Next"))
+        or safe_click(d(description="Tiếp"))
+        or safe_click(d(text="Tiếp"))
+        or safe_click(d(description="Tiếp tục"))
+        or safe_click(d(text="Tiếp tục"))
+        or safe_click(d(description="Continue"))
+        or safe_click(d(text="Continue"))
+        or safe_click(d(description="Xác nhận"))
+        or safe_click(d(text="Xác nhận"))
+        or safe_click(d(description="Confirm"))
+        or safe_click(d(text="Confirm"))
+    )
+    if not clicked_btn:
+        d.click(360, 490)
+        clicked_btn = True
+    return bool(clicked_btn)
+
+
+def _parse_dp_bounds(b_str: str):
+    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", b_str or "")
+    return tuple(map(int, m.groups())) if m else None
+
+
+def _parse_dp_month(text: str) -> int | None:
+    s_l = (text or "").strip().lower()
+    m = re.search(r"(\d+)", s_l)
+    if m:
+        val = int(m.group(1))
+        if 1 <= val <= 12:
+            return val
+    months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    for idx, ab in enumerate(months, 1):
+        if ab in s_l:
+            return idx
+    return None
+
+
+def _get_datepicker_columns(d) -> list[dict]:
+    import xml.etree.ElementTree as ET
+    try:
+        xml = d.dump_hierarchy() or ""
+        root = ET.fromstring(xml)
+    except Exception:
+        return []
+    cols = []
+    for node in root.iter("node"):
+        if node.attrib.get("class") == "android.widget.NumberPicker":
+            pb = _parse_dp_bounds(node.attrib.get("bounds", ""))
+            txt = ""
+            for ch in node:
+                if ch.attrib.get("class") == "android.widget.EditText":
+                    txt = ch.attrib.get("text", "")
+                    break
+            if pb:
+                cols.append({
+                    "bounds": pb,
+                    "cx": (pb[0] + pb[2]) // 2,
+                    "cy": (pb[1] + pb[3]) // 2,
+                    "text": txt,
+                })
+    cols.sort(key=lambda c: c["cx"])
+    return cols
+
+
+def _normalize_target_birth_date(target_date):
+    from datetime import date as _date
+    if hasattr(target_date, "year") and hasattr(target_date, "month") and hasattr(target_date, "day"):
+        ty, tm, td = int(target_date.year), int(target_date.month), int(target_date.day)
+    else:
+        parts = [int(x) for x in re.findall(r"\d+", str(target_date or ""))]
+        if len(parts) >= 3 and parts[0] > 1900:
+            ty, tm, td = parts[0], parts[1], parts[2]
+        elif len(parts) >= 3 and parts[2] > 1900:
+            td, tm, ty = parts[0], parts[1], parts[2]
+        else:
+            ty, tm, td = 1995, 6, 15
+    if ty >= 2000 or ty < 1960:
+        ty = 1995
+    tm = max(1, min(12, tm))
+    td = max(1, min(28, td))
+    return _date(ty, tm, td)
+
+
+def _open_datepicker_with_retry(d, max_attempts: int = 5) -> list[dict]:
+    """Cố gắng mở hộp thoại DatePicker bằng nhiều điểm chạm (text 'tháng', năm, tọa độ) cho đến khi NumberPicker xuất hiện."""
+    for attempt in range(max_attempts):
+        cols = _get_datepicker_columns(d)
+        if len(cols) >= 3 or d(resourceId="android:id/datePicker").exists:
+            return cols
+        opened = False
+        for sel in (d(textContains="tháng"), d(textContains="202"), d(className="android.widget.EditText")):
+            if safe_click(sel):
+                opened = True
+                break
+        if not opened:
+            d.click(360, 458 if attempt % 2 == 0 else 430)
+        time.sleep(0.4)
+        cols = _get_datepicker_columns(d)
+        if len(cols) >= 3 or d(resourceId="android:id/datePicker").exists:
+            return cols
+    return _get_datepicker_columns(d)
+
+
+def select_exact_birthday_on_datepicker(d, device_id: str, target_date) -> str:
+    """
+    Mở chắc chắn hộp thoại DatePicker, cuộn chính xác đến ngày/tháng/năm sinh (< 2000),
+    đọc lại giá trị thực tế rồi bấm Chọn, và xác minh không lọt năm >= 2000 (0 tuổi).
+    """
+    t_date = _normalize_target_birth_date(target_date)
+    t_day, t_month, t_year = t_date.day, t_date.month, t_date.year
+    print(f"👉 Đang đặt chuẩn Ngày sinh ({t_day:02d}/{t_month:02d}/{t_year}, luôn <2000)...")
+
+    actual_d, actual_m, actual_y = t_day, t_month, t_year
+    for outer_try in range(2):
+        cols = _open_datepicker_with_retry(d, max_attempts=5)
+        if len(cols) >= 3:
+            year_col = next((c for c in cols if re.fullmatch(r"\d{4}", c["text"].strip())), cols[-1])
+            month_col = next((c for c in cols if c is not year_col and not c["text"].strip().isdigit()), cols[1])
+            day_col = next((c for c in cols if c is not year_col and c is not month_col), cols[0])
+            day_cx, month_cx, year_cx = day_col["cx"], month_col["cx"], year_col["cx"]
+
+            def _find_col(target_cx: int, fallback_idx: int) -> dict | None:
+                cur_cols = _get_datepicker_columns(d)
+                if len(cur_cols) < 3:
+                    return None
+                return min(cur_cols, key=lambda c: abs(c["cx"] - target_cx)) if target_cx else cur_cols[fallback_idx]
+
+            # 1. Đặt Ngày (trước khi chỉnh Năm để tránh tràn 31->1 làm nhảy Tháng/Năm)
+            for _ in range(20):
+                dc = _find_col(day_cx, 0)
+                if not dc:
+                    break
+                m_d = re.search(r"\d+", dc["text"])
+                if not m_d:
+                    break
+                cur_d = int(m_d.group(0))
+                if cur_d == t_day:
+                    break
+                diff = (t_day - cur_d) % 31
+                if diff <= 15:
+                    d.swipe(dc["cx"], dc["cy"] + 90, dc["cx"], dc["cy"] - 90, duration=0.06 if diff <= 3 else 0.03)
+                else:
+                    d.swipe(dc["cx"], dc["cy"] - 90, dc["cx"], dc["cy"] + 90, duration=0.06 if (31 - diff) <= 3 else 0.03)
+                time.sleep(0.14)
+
+            # 2. Đặt Tháng
+            for _ in range(10):
+                mc = _find_col(month_cx, 1)
+                if not mc:
+                    break
+                cur_m = _parse_dp_month(mc["text"])
+                if cur_m is None or cur_m == t_month:
+                    break
+                diff = (t_month - cur_m) % 12
+                if diff <= 6:
+                    d.swipe(mc["cx"], mc["cy"] + 90, mc["cx"], mc["cy"] - 90, duration=0.06)
+                else:
+                    d.swipe(mc["cx"], mc["cy"] - 90, mc["cx"], mc["cy"] + 90, duration=0.06)
+                time.sleep(0.14)
+
+            # 3. Đặt Năm cuối cùng (bảo đảm luôn < 2000)
+            for _ in range(30):
+                yc = _find_col(year_cx, 2)
+                if not yc:
+                    break
+                m_y = re.search(r"\d{4}", yc["text"])
+                if not m_y:
+                    break
+                cur_y = int(m_y.group(0))
+                if cur_y == t_year:
+                    break
+                diff_y = t_year - cur_y
+                if abs(diff_y) <= 2:
+                    if diff_y < 0:
+                        d.swipe(yc["cx"], yc["cy"] - 85, yc["cx"], yc["cy"] + 85, duration=0.08)
+                    else:
+                        d.swipe(yc["cx"], yc["cy"] + 85, yc["cx"], yc["cy"] - 85, duration=0.08)
+                else:
+                    if diff_y < 0:
+                        d.swipe(yc["cx"], yc["bounds"][1], yc["cx"], 1150, duration=0.03)
+                    else:
+                        d.swipe(yc["cx"], yc["bounds"][3], yc["cx"], 150, duration=0.03)
+                time.sleep(0.18)
+
+            # Đọc lại giá trị thực tế trên DatePicker ngay trước khi bấm Chọn
+            dc_f = _find_col(day_cx, 0)
+            mc_f = _find_col(month_cx, 1)
+            yc_f = _find_col(year_cx, 2)
+            if dc_f and re.search(r"\d+", dc_f["text"]):
+                actual_d = int(re.search(r"\d+", dc_f["text"]).group(0))
+            if mc_f and _parse_dp_month(mc_f["text"]):
+                actual_m = _parse_dp_month(mc_f["text"])
+            if yc_f and re.search(r"\d{4}", yc_f["text"]):
+                actual_y = int(re.search(r"\d{4}", yc_f["text"]).group(0))
+        else:
+            # Fallback cho thiết bị giả lập hoặc giao diện không có NumberPicker chuẩn
+            for _ in range(random.randint(2, 4)):
+                d.swipe(208, 550, 208, 750, duration=0.03)
+                time.sleep(0.04)
+            for _ in range(random.randint(2, 4)):
+                d.swipe(360, 550, 360, 750, duration=0.03)
+                time.sleep(0.04)
+            for _ in range(18):
+                d.swipe(512, 500, 512, 1100, duration=0.03)
+                time.sleep(0.04)
+
+        time.sleep(0.15)
+        clicked_ok = safe_click(d(resourceId="android:id/button1"))
+        if not clicked_ok:
+            for btn_text in ["Chọn", "Đặt", "Set", "OK"]:
+                if safe_click(d(text=btn_text)) or safe_click(d(description=btn_text)):
+                    clicked_ok = True
+                    break
+        time.sleep(0.25)
+
+        # Đối chiếu lại chữ ngày sinh hiển thị ngay trên màn hình "Ngày sinh của bạn là khi nào?"
+        xml_after = ""
+        try:
+            xml_after = d.dump_hierarchy() or ""
+            m_fb = re.search(r'text="(\d{1,2})\s+tháng\s+(\d{1,2}),\s*(\d{4})"', xml_after)
+            if m_fb:
+                actual_d, actual_m, actual_y = int(m_fb.group(1)), int(m_fb.group(2)), int(m_fb.group(3))
+        except Exception:
+            pass
+
+        if actual_y < 2000 and "0 tuổi" not in xml_after.lower():
+            break
+        if outer_try == 0:
+            print(f"⚠️ Bảng Chọn ngày chưa ăn năm <2000 (đang là {actual_y}) -> Mở lại DatePicker lần 2...")
+
+    actual_str = f"{actual_y:04d}-{actual_m:02d}-{actual_d:02d}"
+    print(f"✅ Ngày sinh thực tế trên Facebook Lite: {actual_d:02d}/{actual_m:02d}/{actual_y:04d} ({actual_str})")
+    return actual_str
+
+
+def detect_email_rejection(d, xml_l: str = "") -> tuple[bool, bool]:
+    """Kiểm tra xem Facebook Lite có đang báo lỗi email hay không -> (has_err, is_already_used)."""
+    if not xml_l:
+        try:
+            xml_l = (d.dump_hierarchy() or "").lower()
+        except Exception:
+            xml_l = ""
+    invalid_markers = (
+        "nhập địa chỉ email hợp lệ",
+        "hãy nhập địa chỉ email chính xác",
+        "email không hợp lệ",
+        "enter a valid email",
+        "please enter a valid email",
+    )
+    used_markers = (
+        "đã được sử dụng",
+        "đã liên kết với một tài khoản",
+        "tài khoản hiện có",
+        "already in use",
+        "another account is using",
+    )
+    has_invalid = any(k in xml_l for k in invalid_markers)
+    is_used = any(k in xml_l for k in used_markers)
+    if not has_invalid:
+        try:
+            has_invalid = bool(
+                d(textContains="Nhập địa chỉ email hợp lệ").exists
+                or d(textContains="Hãy nhập địa chỉ email chính xác").exists
+                or d(descriptionContains="Email không hợp lệ").exists
+            )
+        except Exception:
+            pass
+    return (has_invalid or is_used), is_used
+
+
+def clear_and_type_email_verified(d, device_id: str, email_addr: str) -> str:
+    """Xóa sạch ô Email, nhập địa chỉ email đã chuẩn hóa và đối chiếu lại nội dung EditText để tránh dính chữ cũ."""
+    clean_em = extract_clean_email(email_addr) or str(email_addr or "").strip()
+    ed = d(className="android.widget.EditText")
+    if ed.exists:
+        try:
+            safe_click(ed)
+            time.sleep(0.06)
+            ed.clear_text()
+            time.sleep(0.06)
+            ed.set_text("")
+            time.sleep(0.06)
+            ed.set_text(clean_em)
+            time.sleep(0.1)
+            cur_val = (ed.get_text() or "").strip()
+            if cur_val and cur_val != clean_em:
+                # Xóa triệt để ký tự sót nếu app giữ text cũ
+                subprocess.run([ADB_BIN, "-s", device_id, "shell", "input", "keyevent", "123"], capture_output=True, timeout=2)
+                for _ in range(min(80, len(cur_val) + 5)):
+                    subprocess.run([ADB_BIN, "-s", device_id, "shell", "input", "keyevent", "67"], capture_output=True, timeout=2)
+                ed.set_text(clean_em)
+                time.sleep(0.08)
+        except Exception:
+            safe_click(ed)
+            fast_input_text(device_id, clean_em)
+    elif d(descriptionContains="Email").exists:
+        safe_click(d(descriptionContains="Email"))
+        fast_input_text(device_id, clean_em)
+    return clean_em
 
 
 
@@ -262,7 +732,7 @@ def randomize_full_device_identity(device_id: str, app_pkg: str = "com.facebook.
                 port = int(device_id.split(":")[1])
                 ld_index = max(0, (port - 5555) // 2)
         if ld_index >= 0:
-            ldconsole = Path(r"D:\LDPlayer\LDPlayer9\ldconsole.exe")
+            ldconsole = Path(LD_PATH) / "ldconsole.exe"
             if ldconsole.exists():
                 subprocess.run(
                     [
@@ -326,29 +796,38 @@ def handle_fb_lite_registration(device_id: str):
     print(f"⚡ BẮT ĐẦU VÒNG REG MỚI TRÊN [{device_id}] (CHẾ ĐỘ TỐC ĐỘ CAO)")
     print("=" * 60)
 
+    # 0. Kiểm tra và tự cài Facebook Lite đúng ABI (x86 trên LDPlayer) nếu máy ảo chưa có
+    if not ensure_fb_lite_installed(device_id):
+        return False
+
     # 1. Chuẩn bị hồ sơ
     ho, name, birth_date = prompt_profile()
     ho_clean = strip_accents(ho)
     name_clean = strip_accents(name)
-    matkhau = generate_random_password()
+    full_name_clean = f"{ho_clean} {name_clean}"
+    matkhau = generate_random_password(exclude_name=full_name_clean)
     gtinh = random.choice(["Nữ", "Nam"])
     print(f"👤 Hồ sơ: {ho_clean} {name_clean} | {gtinh} | {birth_date}")
 
-    # 2. Lấy Hotmail OAuth2
+    # 2. Lấy Hotmail OAuth2 (làm sạch triệt để nếu dính tab/email lặp)
     mail_line = pop_hotmail_account()
     if not mail_line:
         print("❌ Hết tài khoản Hotmail trong hotmail_list.txt! Hoàn tất công việc.")
-        sys.exit(0)
-    parts = [p.strip() for p in mail_line.split("|")]
-    email_addr = parts[0]
-    refresh_token = parts[2] if len(parts) >= 3 else ""
-    client_id = parts[3] if len(parts) >= 4 else "0000000040170455"
+        return False
+    parsed_hm = parse_hotmail_line(mail_line)
+    if not parsed_hm:
+        print("❌ Dòng Hotmail không hợp lệ!")
+        return False
+    email_addr = parsed_hm["email"]
+    refresh_token = parsed_hm["refresh_token"]
+    client_id = parsed_hm["client_id"]
     print(f"📧 Hotmail: {email_addr}")
 
     # 3. Gắn Proxy xoay (Chỉ nạp lại khi có proxy mới để tiết kiệm 10s)
-    proxy_str = get_resolved_proxy()
+    proxy_str = get_resolved_proxy(device_id)
     if proxy_str and proxy_str != CACHED_PROXY:
-        print(f"🌐 Đổi Proxy xoay mới: {proxy_str}")
+        from proxy_utils import redact_proxy_for_log
+        print(f"🌐 Đổi Proxy xoay mới: {redact_proxy_for_log(proxy_str)}")
         try:
             if ensure_postern_installed(ADB_BIN, device_id):
                 setup_postern_proxy(device_id, proxy_str, ADB_BIN, timeout=25)
@@ -463,11 +942,13 @@ def handle_fb_lite_registration(device_id: str):
             continue
 
         # ==================== ĐIỀU HƯỚNG BƯỚC ĐĂNG KÝ (ƯU TIÊN CAO) ====================
+        try:
+            xml_l = (d.dump_hierarchy() or "").lower()
+        except Exception:
+            xml_l = ""
+
         # 5.4 Màn hình Nhập mã xác nhận (OTP)
-        if (d(descriptionContains="Confirmation code").exists or
-            d(descriptionContains="xác nhận").exists or
-            d(textContains="Confirmation code").exists or
-            d(textContains="Enter the confirmation code").exists):
+        if is_otp_confirmation_screen(d, xml_l):
             if not otp_code:
                 print(f"📬 Đang đọc mã OTP từ Hotmail {email_addr}...")
                 reader = HotmailOTPReader(
@@ -481,45 +962,54 @@ def handle_fb_lite_registration(device_id: str):
                     return False
                 print(f"🎉 Mã OTP: {otp_code}")
 
-                # Điền mã OTP
-                if d(className="android.widget.EditText").exists:
-                    safe_click(d(className="android.widget.EditText"))
-                elif d(descriptionContains="Confirmation code").exists:
-                    safe_click(d(descriptionContains="Confirmation code"))
-                fast_input_text(device_id, otp_code)
-                time.sleep(0.25)
-                safe_click(d(description="Next")) or \
-                    safe_click(d(text="Next")) or \
-                    safe_click(d(description="Tiếp")) or \
-                    safe_click(d(text="Tiếp"))
-                time.sleep(1.2)
+            otp_verified = False
+            for attempt in range(1, 4):
+                print(f"👉 Điền và gửi mã OTP ({otp_code}) [lần {attempt}/3]...")
+                enter_and_submit_otp_code(d, device_id, otp_code)
+                t_verify = time.time() + 2.5
+                while time.time() < t_verify:
+                    time.sleep(0.5)
+                    try:
+                        curr_pkg = (d.app_current() or {}).get("package", "")
+                        chk_xml_l = (d.dump_hierarchy() or "").lower()
+                    except Exception:
+                        curr_pkg, chk_xml_l = "", ""
+                    if (not curr_pkg or curr_pkg == LITE_PKG) and chk_xml_l and not is_otp_confirmation_screen(d, chk_xml_l):
+                        otp_verified = True
+                        break
+                if otp_verified:
+                    break
 
-                # Lấy UID Facebook (từ shared_prefs của Facebook Lite hoặc từ welcome email)
-                print("🔍 Đang lấy UID Facebook...")
-                fb_uid = get_fb_lite_uid(device_id, retries=5, delay=0.8)
-                if fb_uid == "NO_UID" and reader:
-                    fb_uid = reader.fetch_uid_from_welcome_email() or "NO_UID"
-                if fb_uid != "NO_UID":
-                    print(f"🆔 Tìm thấy UID Facebook: {fb_uid} (https://www.facebook.com/{fb_uid})")
-                else:
-                    print("⚠️ Chưa bóc tách được UID (sẽ tạm lưu NO_UID)")
+            if not otp_verified:
+                print("❌ Đã nhập OTP nhưng màn hình chưa chuyển khỏi bước xác nhận mã!")
+                return False
 
-                # Lưu tài khoản thành công
-                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                acc_file = PROJECT_ROOT / "registered_accounts.txt"
-                acc_line = f"{fb_uid}|{matkhau}|{email_addr}|{ho_clean} {name_clean}|{birth_date}|OTP:{otp_code}|LIVE|{now_str}|{now_str}\n"
-                with open(acc_file, "a", encoding="utf-8") as f:
-                    f.write(acc_line)
-                account_saved = True
-                elapsed = time.time() - start_time
-                print("=" * 60)
-                print(f"🎉🎉 REG THÀNH CÔNG TÀI KHOẢN TRONG {elapsed:.1f} GIÂY!")
-                print(f"💾 {acc_line.strip()}")
-                print("=" * 60)
-                return True
+            # Lấy UID Facebook (từ shared_prefs của Facebook Lite hoặc từ welcome email)
+            print("🔍 Đang lấy UID Facebook...")
+            fb_uid = get_fb_lite_uid(device_id, retries=5, delay=0.8)
+            if fb_uid == "NO_UID" and reader:
+                fb_uid = reader.fetch_uid_from_welcome_email() or "NO_UID"
+            if fb_uid != "NO_UID":
+                print(f"🆔 Tìm thấy UID Facebook: {fb_uid} (https://www.facebook.com/{fb_uid})")
+            else:
+                print("⚠️ Chưa bóc tách được UID (sẽ tạm lưu NO_UID)")
+
+            # Lưu tài khoản thành công
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            acc_file = PROJECT_ROOT / "registered_accounts.txt"
+            acc_line = f"{fb_uid}|{matkhau}|{email_addr}|{ho_clean} {name_clean}|{birth_date}|OTP:{otp_code}|LIVE|{now_str}|{now_str}|N/A - LIVE\n"
+            with open(acc_file, "a", encoding="utf-8") as f:
+                f.write(acc_line)
+            account_saved = True
+            elapsed = time.time() - start_time
+            print("=" * 60)
+            print(f"🎉🎉 REG THÀNH CÔNG TÀI KHOẢN TRONG {elapsed:.1f} GIÂY!")
+            print(f"💾 {acc_line.strip()}")
+            print("=" * 60)
+            return True
 
         # 5.4b Phát hiện Checkpoint 282 (Confirm you're human / Verification selfie)
-        if "confirm you're human" in xml.lower() or "verification selfie" in xml.lower():
+        if "confirm you're human" in xml_l or "verification selfie" in xml_l:
             print("🚨 PHÁT HIỆN CHECKPOINT 282! TỰ ĐỘNG KÍCH HOẠT AUTO KHÁNG 282...")
             try:
                 from khang_282 import auto_khang_282
@@ -615,32 +1105,24 @@ def handle_fb_lite_registration(device_id: str):
         # 5.10 Màn hình "Ngày sinh của bạn là khi nào?"
         if d(descriptionContains="Ngày sinh").exists or d(textContains="Ngày sinh").exists:
             if "bday_done" not in done_actions:
-                print("👉 Đang cuộn thay đổi Ngày, Tháng và Năm sinh (<2000)...")
-                d.click(360, 458)  # Mở popup DatePicker
-                time.sleep(0.4)
-
-                # 1. Cuộn đổi Ngày (Cột 1: X=208)
-                for _ in range(random.randint(2, 6)):
-                    d.swipe(208, 550, 208, 750, duration=0.03) if random.random() > 0.5 else d.swipe(208, 750, 208, 550, duration=0.03)
-                    time.sleep(0.04)
-
-                # 2. Cuộn đổi Tháng (Cột 2: X=360)
-                for _ in range(random.randint(2, 6)):
-                    d.swipe(360, 550, 360, 750, duration=0.03) if random.random() > 0.5 else d.swipe(360, 750, 360, 550, duration=0.03)
-                    time.sleep(0.04)
-
-                # 3. Cuộn Năm sinh về trước năm 2000 (Cột 3: X=512)
-                # Vuốt 9-10 lần đảm bảo năm lùi sâu về 1990 - 1998 (< 2000)
-                for _ in range(10):
-                    d.swipe(512, 530, 512, 850, duration=0.04)
-                    time.sleep(0.04)
-
-                time.sleep(0.2)
-                safe_click(d(text="Chọn")) or safe_click(d(text="Đặt")) or safe_click(d(description="Chọn")) or safe_click(d(text="Set")) or safe_click(d(text="OK"))
-                time.sleep(0.25)
-                done_actions.add("bday_done")
-                last_click["bday_next"] = now
-            if now - last_click.get("bday_next", 0) > 1.2:
+                chosen_bd = select_exact_birthday_on_datepicker(d, device_id, birth_date)
+                try:
+                    chosen_yr = int(str(chosen_bd).split("-")[0])
+                except Exception:
+                    chosen_yr = 2026
+                if chosen_yr < 2000:
+                    birth_date = chosen_bd
+                    done_actions.add("bday_done")
+                    last_click["bday_next"] = now
+                else:
+                    bday_fail = last_click.get("bday_retry_cnt", 0) + 1
+                    last_click["bday_retry_cnt"] = bday_fail
+                    if bday_fail >= 3:
+                        print("❌ Không đặt được năm sinh < 2000 sau 3 lần thử -> Dừng để tránh reg nick 0 tuổi!")
+                        return False
+                    time.sleep(0.4)
+                    continue
+            if "bday_done" in done_actions and now - last_click.get("bday_next", 0) > 1.2:
                 safe_click(d(description="Tiếp")) or safe_click(d(text="Tiếp"))
                 last_click["bday_next"] = now
             time.sleep(0.35)
@@ -674,22 +1156,37 @@ def handle_fb_lite_registration(device_id: str):
 
         # 5.13 Màn hình "Email của bạn là gì?"
         if not is_login and (d(textContains="Email của bạn là gì").exists or d(descriptionContains="Email của bạn là gì").exists or (d(text="Email").exists and not d(text="Mật khẩu").exists)):
-            if "email_typed" not in done_actions or d(textContains="Nhập địa chỉ email hợp lệ").exists:
+            has_email_err, is_email_used = detect_email_rejection(d)
+            if "email_typed" in done_actions and has_email_err and (now - last_click.get("email_next", 0) > 1.0):
+                email_retry_cnt = last_click.get("email_retry_cnt", 0)
+                email_swap_cnt = last_click.get("email_swap_cnt", 0)
+                if email_retry_cnt == 0 and not is_email_used:
+                    print(f"⚠️ Facebook báo Email chưa hợp lệ -> Xóa sạch và nhập lại '{email_addr}'...")
+                    last_click["email_retry_cnt"] = 1
+                    done_actions.discard("email_typed")
+                elif email_swap_cnt < 3:
+                    next_line = pop_hotmail_account()
+                    parsed_next = parse_hotmail_line(next_line) if next_line else None
+                    if not parsed_next:
+                        print(f"❌ Facebook từ chối email '{email_addr}' và kho Hotmail không còn mail dự phòng!")
+                        return False
+                    print(f"⚠️ Facebook từ chối email '{email_addr}' -> Đổi sang Hotmail mới: {parsed_next['email']}")
+                    email_addr = parsed_next["email"]
+                    refresh_token = parsed_next["refresh_token"]
+                    client_id = parsed_next["client_id"]
+                    last_click["email_swap_cnt"] = email_swap_cnt + 1
+                    last_click["email_retry_cnt"] = 0
+                    done_actions.discard("email_typed")
+                else:
+                    print("❌ Đã thử đổi 3 Hotmail nhưng đều bị Facebook từ chối -> Dừng vòng này.")
+                    return False
+
+            if "email_typed" not in done_actions:
+                email_addr = extract_clean_email(email_addr) or email_addr.strip()
                 print(f"👉 Điền email: {email_addr}...")
-                ed = d(className="android.widget.EditText")
-                if ed.exists:
-                    try:
-                        ed.clear_text()
-                        time.sleep(0.08)
-                        ed.set_text(email_addr)
-                    except Exception:
-                        safe_click(ed)
-                        fast_input_text(device_id, email_addr)
-                elif d(descriptionContains="Email").exists:
-                    safe_click(d(descriptionContains="Email"))
-                    fast_input_text(device_id, email_addr)
+                clear_and_type_email_verified(d, device_id, email_addr)
                 done_actions.add("email_typed")
-                last_click["email_next"] = now
+                last_click["email_next"] = 0
                 time.sleep(0.15)
             if now - last_click.get("email_next", 0) > 1.2:
                 safe_click(d(description="Tiếp")) or safe_click(d(text="Tiếp"))
@@ -711,7 +1208,7 @@ def handle_fb_lite_registration(device_id: str):
             pass_retry_cnt = last_click.get("pass_retry_cnt", 0)
             if "pass_typed" in done_actions and has_pass_error and (now - last_click.get("pass_next", 0) > 1.5) and pass_retry_cnt < 2:
                 print("⚠️ Facebook báo lỗi mật khẩu (quá ngắn hoặc dễ đoán)! Đang tạo lại mật khẩu mới siêu mạnh...")
-                matkhau = generate_random_password(exclude_name=name_clean)
+                matkhau = generate_random_password(exclude_name=f"{ho_clean} {name_clean}")
                 last_click["pass_retry_cnt"] = pass_retry_cnt + 1
                 done_actions.discard("pass_typed")
                 edits = d(className="android.widget.EditText")
@@ -834,6 +1331,10 @@ def main():
             print(f"✅ Vòng #{loop_count} thành công!")
         else:
             print(f"⚠️ Vòng #{loop_count} kết thúc.")
+            ht_file = PROJECT_ROOT / "hotmail_list.txt"
+            if not ht_file.exists() or not [l for l in ht_file.read_text(encoding="utf-8").splitlines() if l.strip()]:
+                print("⏹️ Dừng vòng lặp vì hotmail_list.txt đang trống.")
+                break
 
         if os.getenv("AUTO_LOOP_REG", "1") != "1":
             break
