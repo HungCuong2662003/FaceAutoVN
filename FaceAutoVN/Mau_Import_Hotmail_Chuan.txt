@@ -1,0 +1,5 @@
+# FILE MAU IMPORT HOTMAIL OAUTH2 CHUAN - FACEAUTOVN
+# Dinh dang chuan: email|password|refresh_token|client_id
+# Luu y: Co the bo trong client_id (tool tu dien 0000000040170455), hoac dan file tu shop dinh dang ; , Tab deu duoc.
+# Xoa hoac giu dong vi du @example.invalid ben duoi (tool tu dong bo qua khi Import):
+mau_demo_xoa_dong_nay@example.invalid|MatKhauMail123|M.C531_BAY.0.U.-TokenMau...|0000000040170455

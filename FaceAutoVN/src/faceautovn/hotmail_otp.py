@@ -8,9 +8,316 @@ import base64
 import email
 from email.header import decode_header
 import imaplib
+from pathlib import Path
 import re
 import time
 import requests
+
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+
+
+def extract_clean_email(text: str) -> str:
+    """Trích xuất địa chỉ email sạch đầu tiên, loại bỏ hoàn toàn dấu tab/khoảng trắng thừa."""
+    if not text:
+        return ""
+    m = _EMAIL_RE.search(str(text).strip())
+    return m.group(0).strip() if m else ""
+
+
+def _is_placeholder_email(email_addr: str) -> bool:
+    low = (email_addr or "").strip().lower()
+    return (
+        not low
+        or low.endswith(".invalid")
+        or low.startswith("mau_demo_")
+        or low in ("cuongfb2001@hotmail.com", "ten@vidu.com")
+    )
+
+
+def _split_hotmail_raw_tokens(s: str) -> list[str]:
+    """Tách linh hoạt các kiểu định dạng shop: |, Tab, ;, , hoặc : (nếu chỉ dùng dấu hai chấm)."""
+    if any(sep in s for sep in ("|", "\t", ";", ",")):
+        return [p.strip() for p in re.split(r"[\t|;,]+", s) if p.strip()]
+    if "://" not in s and s.count(":") >= 2 and "@" in s.split(":", 1)[0]:
+        return [p.strip() for p in s.split(":") if p.strip()]
+    return [s]
+
+
+def parse_hotmail_line(raw_line: str, default_client_id: str = "0000000040170455") -> dict | None:
+    """
+    Chuẩn hóa một dòng Hotmail từ nhiều định dạng nhập khác nhau:
+    - email|password|refresh_token|client_id
+    - email\\temail|password|refresh_token|client_id (copy từ Excel/shop bị trùng cột mail + Tab)
+    - email;password;refresh_token / CSV / email:password:refresh_token / Excel sai thứ tự cột Token & Client ID
+    """
+    s = (raw_line or "").strip()
+    if not s or s.startswith("#"):
+        return None
+
+    parts = _split_hotmail_raw_tokens(s)
+    if not parts:
+        return None
+
+    # Nếu cột đầu bị dính nhiều cột phân cách bởi khoảng trắng (vd: "1 a@hotmail.com" hoặc "a@hotmail.com  a@hotmail.com")
+    if " " in parts[0]:
+        head_tokens = [t.strip() for t in parts[0].split() if t.strip()]
+        if len(head_tokens) >= 2 and (_EMAIL_RE.search(head_tokens[0]) or _EMAIL_RE.search(head_tokens[1])):
+            parts = head_tokens + parts[1:]
+
+    # Bỏ STT ở đầu nếu có (vd: "1|email@hotmail.com|...")
+    if len(parts) >= 2 and parts[0].isdigit() and _EMAIL_RE.search(parts[1]):
+        parts = parts[1:]
+
+    email_addr = extract_clean_email(parts[0])
+    if not email_addr:
+        for idx, tok in enumerate(parts):
+            found = extract_clean_email(tok)
+            if found:
+                email_addr = found
+                parts = [tok] + parts[idx + 1 :]
+                break
+    if not email_addr or _is_placeholder_email(email_addr):
+        return None
+
+    # Loại bỏ các cột email bị lặp ngay phía sau cột email đầu tiên
+    while len(parts) >= 2:
+        dup_email = extract_clean_email(parts[1])
+        if dup_email and dup_email.lower() == email_addr.lower() and parts[1].strip().lower() == email_addr.lower():
+            parts.pop(1)
+        else:
+            break
+
+    rem = [p.strip() for p in parts[1:] if p.strip()]
+    password = ""
+    refresh_token = ""
+    client_id = ""
+
+    # Nhận diện thông minh nếu file Excel bị đảo cột refresh_token / client_id / password
+    token_idx = next(
+        (i for i, tok in enumerate(rem) if tok.startswith(("M.", "0.A", "Ew")) or len(tok) >= 45),
+        None,
+    )
+    if token_idx is not None:
+        refresh_token = rem[token_idx]
+        leftovers = []
+        for i, tok in enumerate(rem):
+            if i == token_idx:
+                continue
+            if not client_id and (_UUID_RE.match(tok) or _HEX16_RE.match(tok)):
+                client_id = tok
+            else:
+                leftovers.append(tok)
+        if leftovers:
+            password = leftovers[0]
+        if not client_id and len(leftovers) >= 2:
+            client_id = leftovers[1]
+        if not client_id:
+            client_id = default_client_id
+    else:
+        password = rem[0] if len(rem) >= 1 else ""
+        refresh_token = rem[1] if len(rem) >= 2 else ""
+        client_id = rem[2] if len(rem) >= 3 and rem[2] else default_client_id
+
+    normalized = f"{email_addr}|{password}|{refresh_token}|{client_id}"
+    return {
+        "email": email_addr,
+        "password": password,
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "normalized": normalized,
+    }
+
+
+def normalize_hotmail_line(raw_line: str, default_client_id: str = "0000000040170455") -> str:
+    """Chuẩn hóa một dòng Hotmail về dạng chuẩn email|password|refresh_token|client_id."""
+    parsed = parse_hotmail_line(raw_line, default_client_id=default_client_id)
+    return parsed["normalized"] if parsed else ""
+
+
+def sanitize_hotmail_file(file_path: Path) -> tuple[int, int]:
+    """Chuẩn hóa và khử trùng email trong hotmail_list.txt ngay tại chỗ -> (số dòng hợp lệ, số dòng đã sửa)."""
+    p = Path(file_path)
+    if not p.exists():
+        return 0, 0
+    raw_lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+    clean_lines: list[str] = []
+    seen: set[str] = set()
+    modified = 0
+    for raw in raw_lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        norm = normalize_hotmail_line(s)
+        if not norm:
+            modified += 1
+            continue
+        em_key = norm.split("|", 1)[0].lower()
+        if norm != s:
+            modified += 1
+        if em_key in seen:
+            modified += 1
+            continue
+        seen.add(em_key)
+        clean_lines.append(norm)
+    p.write_text("\n".join(clean_lines) + ("\n" if clean_lines else ""), encoding="utf-8")
+    return len(clean_lines), modified
+
+
+def write_hotmail_template(dest_path: Path) -> Path:
+    """Tạo file mẫu chuẩn cố định (.xlsx hoặc .txt) để người dùng điền/copy từ shop rồi Import lại."""
+    p = Path(dest_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.suffix.lower() == ".xlsx":
+        import openpyxl
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Mau_Import_Hotmail"
+
+        headers = [
+            "Email Hotmail/Outlook",
+            "Mật Khẩu Mail",
+            "Refresh Token (OAuth2)",
+            "Client ID (Tùy chọn)",
+        ]
+        ws.append(headers)
+        ws.append([
+            "mau_demo_xoa_dong_nay@example.invalid",
+            "MatKhauMail123",
+            "M.C531_BAY.0.U.-TokenMauOAuth2ThayTheBangTokenThat...",
+            "0000000040170455",
+        ])
+
+        header_fill = PatternFill(start_color="4C1D95", end_color="4C1D95", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True, size=11)
+        demo_font = Font(color="64748B", italic=True, size=10)
+        thin_border = Border(
+            left=Side(style="thin", color="CBD5E1"),
+            right=Side(style="thin", color="CBD5E1"),
+            top=Side(style="thin", color="CBD5E1"),
+            bottom=Side(style="thin", color="CBD5E1"),
+        )
+        for col_idx in range(1, 5):
+            c_hdr = ws.cell(row=1, column=col_idx)
+            c_hdr.fill = header_fill
+            c_hdr.font = header_font
+            c_hdr.alignment = Alignment(horizontal="center", vertical="center")
+            c_hdr.border = thin_border
+
+            c_demo = ws.cell(row=2, column=col_idx)
+            c_demo.font = demo_font
+            c_demo.border = thin_border
+
+        ws.freeze_panes = "A2"
+        for col_letter, width in [("A", 36), ("B", 20), ("C", 54), ("D", 38)]:
+            ws.column_dimensions[col_letter].width = width
+        try:
+            wb.save(str(p))
+        finally:
+            wb.close()
+    else:
+        txt_content = (
+            "# FILE MAU IMPORT HOTMAIL OAUTH2 CHUAN - FACEAUTOVN\n"
+            "# Dinh dang chuan: email|password|refresh_token|client_id\n"
+            "# Luu y: Co the bo trong client_id (tool tu dien 0000000040170455), hoac dan file tu shop dinh dang ; , Tab deu duoc.\n"
+            "# Xoa hoac giu dong vi du @example.invalid ben duoi (tool tu dong bo qua khi Import):\n"
+            "mau_demo_xoa_dong_nay@example.invalid|MatKhauMail123|M.C531_BAY.0.U.-TokenMau...|0000000040170455\n"
+        )
+        p.write_text(txt_content, encoding="utf-8")
+    return p
+
+
+def _read_text_with_fallback(file_path: Path) -> str:
+    raw_bytes = Path(file_path).read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "utf-16", "cp1258", "latin-1"):
+        try:
+            return raw_bytes.decode(enc)
+        except Exception:
+            continue
+    return raw_bytes.decode("utf-8", errors="ignore")
+
+
+def load_hotmail_records_from_file(file_path: Path) -> tuple[list[str], int]:
+    """Đọc & chuẩn hóa danh sách Hotmail từ file .xlsx / .txt / .csv / .tsv -> (normalized_lines, skipped_invalid)."""
+    p = Path(file_path)
+    if not p.exists():
+        return [], 0
+
+    raw_rows: list[str] = []
+    if p.suffix.lower() == ".xlsx":
+        import openpyxl
+
+        wb = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
+        try:
+            for ws in wb.worksheets:
+                for row in ws.iter_rows(values_only=True):
+                    cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
+                    if cells:
+                        raw_rows.append("|".join(cells))
+        finally:
+            wb.close()
+    else:
+        raw_rows = [ln.strip() for ln in _read_text_with_fallback(p).splitlines() if ln.strip()]
+
+    results: list[str] = []
+    seen: set[str] = set()
+    skipped_invalid = 0
+    for idx, raw in enumerate(raw_rows):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        low = s.lower()
+        # Bỏ qua dòng tiêu đề Excel/CSV hoặc dòng demo của template không phải dữ liệu thật
+        if ".invalid" in low or "mau_demo_" in low:
+            continue
+        if idx == 0 and "@" not in s and any(h in low for h in ("email", "hotmail", "password", "refresh_token", "client_id", "tài khoản")):
+            continue
+        if "@" not in s and any(h in low for h in ("email hotmail", "mật khẩu mail", "refresh token")):
+            continue
+
+        norm = normalize_hotmail_line(s)
+        if not norm:
+            skipped_invalid += 1
+            continue
+        em_key = norm.split("|", 1)[0].lower()
+        if em_key in seen:
+            continue
+        seen.add(em_key)
+        results.append(norm)
+    return results, skipped_invalid
+
+
+def merge_hotmail_lines(existing_lines: list[str], incoming_lines: list[str]) -> tuple[list[str], int, int]:
+    """Gộp danh sách mới vào kho hiện tại (chuẩn hóa & khử trùng theo email) -> (merged, added_new, skipped_dup)."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in existing_lines:
+        norm = normalize_hotmail_line(raw) or raw.strip()
+        if not norm:
+            continue
+        em_key = norm.split("|", 1)[0].strip().lower()
+        if em_key not in seen:
+            seen.add(em_key)
+            merged.append(norm)
+
+    added = 0
+    dup = 0
+    for raw in incoming_lines:
+        norm = normalize_hotmail_line(raw)
+        if not norm:
+            continue
+        em_key = norm.split("|", 1)[0].strip().lower()
+        if em_key in seen:
+            dup += 1
+            continue
+        seen.add(em_key)
+        merged.append(norm)
+        added += 1
+    return merged, added, dup
 
 
 class HotmailOTPReader:
