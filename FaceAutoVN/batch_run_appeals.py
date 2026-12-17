@@ -29,7 +29,12 @@ ACC_FILE = PROJECT_ROOT / "registered_accounts.txt"
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "src" / "faceautovn"))
 from ldplayer_paths import find_adb_path
-from postern_vpn import dismiss_postern_android14_dialogs, ensure_postern_installed, ensure_postern_match_all_rule
+from postern_vpn import (
+    apply_proxy_bandwidth_firewall,
+    dismiss_postern_android14_dialogs,
+    ensure_postern_installed,
+    ensure_postern_match_all_rule,
+)
 from proxy_utils import parse_proxy_endpoint, redact_proxy_for_log
 
 ADB_PATH = find_adb_path(PROJECT_ROOT)
@@ -84,6 +89,8 @@ def rotate_proxy_and_update_postern(device_id: str = "127.0.0.1:5555", proxy_idx
     if not ensure_postern_installed(adb_bin, device_id):
         print(f"❌ [{device_id}] Chưa cài đặt Postern VPN trên máy ảo (thiếu apk/postern.apk)!")
         return ""
+
+    apply_proxy_bandwidth_firewall(adb_bin, device_id)
 
     subprocess.run([adb_bin, "-s", device_id, "shell", "appops", "set", "com.tunnelworkshop.postern", "ACTIVATE_VPN", "allow"],
                    capture_output=True, timeout=4)
@@ -266,9 +273,18 @@ def login_and_appeal(acc: dict, device_id: str = "127.0.0.1:5555") -> str:
                        capture_output=True, timeout=5)
         subprocess.run([adb_bin, "-s", device_id, "shell", "settings", "delete", "secure", "autofill_service"],
                        capture_output=True, timeout=5)
-        for perm in ["android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.CAMERA"]:
+        for perm in [
+            "android.permission.READ_MEDIA_IMAGES",
+            "android.permission.READ_MEDIA_VIDEO",
+            "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+            "android.permission.READ_EXTERNAL_STORAGE",
+            "android.permission.WRITE_EXTERNAL_STORAGE",
+            "android.permission.CAMERA",
+        ]:
             subprocess.run([adb_bin, "-s", device_id, "shell", "pm", "grant", "com.facebook.lite", perm],
                            capture_output=True, timeout=5)
+        subprocess.run([adb_bin, "-s", device_id, "shell", "appops", "set", "com.facebook.lite", "READ_MEDIA_IMAGES", "allow"],
+                       capture_output=True, timeout=5)
     except Exception:
         pass
 

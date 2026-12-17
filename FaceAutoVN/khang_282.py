@@ -288,18 +288,28 @@ def handle_save_login_and_popups(d) -> bool:
             time.sleep(0.8)
             clicked = True
     elif (
-        d(resourceId="com.android.permissioncontroller:id/permission_allow_button").exists
+        d(resourceId="com.android.permissioncontroller:id/permission_allow_all_button").exists
+        or d(resourceId="com.android.permissioncontroller:id/permission_allow_button").exists
         or d(resourceId="com.android.permissioncontroller:id/permission_allow_foreground_only_button").exists
-        or "cho phép" in xml_l
-        or "allow" in xml_l
+        or d(text="CHO PHÉP TẤT CẢ").exists
+        or d(text="Cho phép tất cả").exists
+        or d(text="ALLOW ALL").exists
+        or d(text="Allow all").exists
+        or d(text="CHO PHÉP").exists
+        or d(text="Allow").exists
     ):
         if click_first_existing(
+            d(resourceId="com.android.permissioncontroller:id/permission_allow_all_button"),
+            d(text="CHO PHÉP TẤT CẢ"),
+            d(text="Cho phép tất cả"),
+            d(text="ALLOW ALL"),
+            d(text="Allow all"),
             d(resourceId="com.android.permissioncontroller:id/permission_allow_button"),
             d(resourceId="com.android.permissioncontroller:id/permission_allow_foreground_only_button"),
             d(resourceId="com.android.packageinstaller:id/permission_allow_button"),
             d(text="CHO PHÉP"),
             d(text="Allow"),
-            d(textContains="Cho phép"),
+            d(className="android.widget.Button", textContains="Cho phép"),
         ):
             print("👉 Bấm Cho phép quyền...")
             time.sleep(0.8)
@@ -615,16 +625,39 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
                 time.sleep(3)
                 continue
 
-        # 5. Màn hình Thư viện Gallery picker
+        # 5. Màn hình Android 14 Photo Picker & Thư viện Gallery picker
+        if "chọn ảnh và video mà bạn cho phép" in xml_l or "com.android.providers.media.module" in xml_l:
+            print("👉 Đang ở Android 14 Photo Picker -> Chọn ảnh đầu tiên (180, 560)...")
+            d.click(180, 560)
+            time.sleep(0.8)
+            click_first_existing(
+                d(text="Cho phép"), d(text="CHO PHÉP"), d(text="Allow"),
+                d(text="Thêm"), d(text="Add"), d(text="Xong"), d(text="Done"),
+            )
+            photo_uploaded = True
+            time.sleep(2.5)
+            continue
+
         if "gallery" in xml_l or "tap for more options" in xml_l or d(text="Gallery").exists:
-            print("👉 Đang ở Gallery -> Bấm chọn ảnh đầu tiên (120, 200)...")
-            d.click(120, 200)
+            if "view all media" in xml_l or "xem tất cả" in xml_l or "quản lý" in xml_l:
+                print("👉 Đang ở Gallery (Android 14 partial access) -> Bấm chọn ảnh selfie ô thứ 2 (360, 340)...")
+                d.click(360, 340)
+            else:
+                print("👉 Đang ở Gallery -> Bấm chọn ảnh đầu tiên (120, 260)...")
+                d.click(120, 260)
             photo_uploaded = True
             time.sleep(3)
             continue
 
-        # Kiểm tra xem màn hình đã hiển thị ảnh và nút Submit chưa
-        has_submit_btn = (
+        # Kiểm tra xem màn hình có nút Upload selfie hoặc Submit chưa; phân biệt Submit xám (Screen 3) vs Submit xanh (Screen 7)
+        has_upload_prompt = (
+            '[32,488][688,552]' in xml
+            or "take a selfie" in xml_l
+            or "upload a verification selfie" in xml_l
+            or "upload image" in xml_l
+            or "tải ảnh" in xml_l
+        )
+        has_submit_ui = (
             d(text="Submit").exists
             or d(description="Submit").exists
             or d(text="Gửi").exists
@@ -634,9 +667,17 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
             or '[32,1112][688,1184]' in xml
             or '[32,1112]' in xml
         )
+        blue_submit_y = None
+        if has_upload_prompt or has_submit_ui:
+            screen_cap = temp_dir / f"temp_submit_check_{dev_tag}.png"
+            try:
+                d.screenshot(str(screen_cap))
+                blue_submit_y = find_solid_blue_button_y(screen_cap, y_min=950, y_max=1260)
+            except Exception:
+                blue_submit_y = None
 
-        # 6. Màn hình 'Upload a verification selfie' (chỉ thực hiện khi CHƯA có ảnh / chưa có nút Submit)
-        if not photo_uploaded and not has_submit_btn and ('[32,488][688,552]' in xml or "take a selfie" in xml_l or "upload a verification selfie" in xml_l or "upload image" in xml_l):
+        # 6. Màn hình 'Upload a verification selfie' (chỉ thực hiện khi CHƯA có ảnh / nút Submit còn xám)
+        if not photo_uploaded and not blue_submit_y and has_upload_prompt:
             print("👉 Phát hiện màn hình tải ảnh chân dung (Selfie)...")
             sample = random.choice(selfie_files)
             print(f"📸 Sử dụng ảnh mẫu: {sample.name}")
@@ -646,19 +687,41 @@ def auto_khang_282(device_id: str = "127.0.0.1:5555", timeout: int = 120):
             print(f"📥 Đã nạp ảnh vào thư viện máy ảo: {remote_p}")
             time.sleep(1)
 
-            print("👉 Bấm nút 'Upload image or take photo' (360, 520)...")
-            d.click(360, 520)
+            clicked_upload = False
+            try:
+                import xml.etree.ElementTree as ET
+                root = ET.fromstring(xml)
+                for elem in root.iter():
+                    el_txt = ((elem.attrib.get("text") or "") + " " + (elem.attrib.get("content-desc") or "")).lower()
+                    if any(k in el_txt for k in ("upload image", "take a selfie", "tải ảnh")):
+                        m_b = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", elem.attrib.get("bounds", ""))
+                        if m_b:
+                            x1, y1, x2, y2 = map(int, m_b.groups())
+                            if y1 >= 350:
+                                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                                print(f"👉 Bấm nút Upload Selfie theo bounds ({cx}, {cy})...")
+                                d.click(cx, cy)
+                                clicked_upload = True
+                                break
+            except Exception:
+                pass
+
+            if not clicked_upload:
+                if not click_first_existing(
+                    d(textContains="Upload image"),
+                    d(descriptionContains="Upload image"),
+                    d(textContains="Tải ảnh"),
+                    d(descriptionContains="Tải ảnh"),
+                ):
+                    upload_y = 520 if "[32,488]" in xml else 545
+                    print(f"👉 Bấm nút 'Upload image or take photo' (360, {upload_y})...")
+                    d.click(360, upload_y)
             time.sleep(3)
             continue
 
-        # 7. Ảnh đã hiển thị trên màn hình: Bấm Submit để nộp đơn kháng nghị lên Meta
-        if photo_uploaded or has_submit_btn:
-            submit_y = 1147
-            screen_cap = temp_dir / f"temp_submit_cap_{dev_tag}.png"
-            d.screenshot(str(screen_cap))
-            btn_y = find_solid_blue_button_y(screen_cap, y_min=1050, y_max=1250)
-            if btn_y:
-                submit_y = btn_y
+        # 7. Ảnh đã hiển thị trên màn hình (Submit chuyển xanh): Bấm Submit để nộp đơn kháng nghị lên Meta
+        if photo_uploaded or blue_submit_y:
+            submit_y = blue_submit_y or 1180
 
             print(f"👉 BẤM 'SUBMIT' NỘP ĐƠN KHÁNG NGHỊ (360, {submit_y})...")
             # 1. Bấm qua UI element chuẩn
